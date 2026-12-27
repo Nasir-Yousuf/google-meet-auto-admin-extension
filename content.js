@@ -35,11 +35,11 @@
 
   const lastClickedAt = new WeakMap();
   let lastPeopleClickAt = 0;
-  let activeAction = null; // { id, kind, button, count, container, phase }
+  let queuedAction = null; // { id, kind, button, count, container }
+  const confirmingActions = new Map(); // actionId -> { id, kind, button, clickedAt, timerId }
   let scanTimer = null;
   let microScanQueued = false;
   let actionTimer = null;
-  let confirmTimer = null;
   let uiWarningTimer = null;
   let pollInterval = null;
   let observer = null;
@@ -52,6 +52,37 @@
 
   function isTabHidden() {
     return typeof document !== 'undefined' && document.hidden === true;
+  }
+
+  function simulateButtonClick(el) {
+    if (!el) return;
+    if (typeof el.dispatchEvent === 'function') {
+      const baseOpts = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: typeof window !== 'undefined' ? window : undefined,
+        button: 0,
+        buttons: 1
+      };
+      try {
+        if (typeof PointerEvent === 'function') {
+          el.dispatchEvent(new PointerEvent('pointerdown', { ...baseOpts, pointerType: 'mouse', isPrimary: true }));
+        }
+        if (typeof MouseEvent === 'function') {
+          el.dispatchEvent(new MouseEvent('mousedown', baseOpts));
+        }
+        if (typeof PointerEvent === 'function') {
+          el.dispatchEvent(new PointerEvent('pointerup', { ...baseOpts, buttons: 0, pointerType: 'mouse', isPrimary: true }));
+        }
+        if (typeof MouseEvent === 'function') {
+          el.dispatchEvent(new MouseEvent('mouseup', { ...baseOpts, buttons: 0 }));
+        }
+      } catch {
+        // Fall through to el.click() even if synthetic pointer/mouse events are unsupported.
+      }
+    }
+    el.click();
   }
 
   function resolveEffectiveTheme() {
@@ -248,9 +279,12 @@
     scanTimer = clearTimer(scanTimer);
     microScanQueued = false;
     actionTimer = clearTimer(actionTimer);
-    confirmTimer = clearTimer(confirmTimer);
     uiWarningTimer = clearTimer(uiWarningTimer);
-    activeAction = null;
+    queuedAction = null;
+    for (const entry of confirmingActions.values()) {
+      clearTimer(entry.timerId);
+    }
+    confirmingActions.clear();
   }
 
   function isCoolingDown(button, kind) {
@@ -318,7 +352,7 @@
 
     lastPeopleClickAt = now;
     try {
-      people.button.click();
+      simulateButtonClick(people.button);
     } catch (err) {
       const friendly = formatFriendlyError(err);
       safeSendMessage(MESSAGE_TYPES.REPORT_ERROR, {
@@ -338,7 +372,7 @@
 
   function scheduleScanImmediate() {
     if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) return;
-    if (activeAction || microScanQueued) return;
+    if (queuedAction || microScanQueued) return;
     microScanQueued = true;
     const run = () => {
       microScanQueued = false;
@@ -351,38 +385,63 @@
     }
   }
 
-  function verifyConfirmation(action) {
-    confirmTimer = null;
-    if (contextInvalidated || !activeAction || activeAction.id !== action.id) return;
-
-    const labels = matcher.buildLabelSets(settings.customLabels);
-    const btn = action.button;
-    const allowZeroOpacity = isTabHidden();
-    const stillMountedAndEnabled =
+  function isActionButtonStillActive(btn, labels) {
+    return (
       btn &&
       btn.isConnected !== false &&
-      matcher.isVisibleElement(btn, window, { allowZeroOpacity }) &&
+      matcher.isVisibleElement(btn, window, { allowZeroOpacity: isTabHidden() }) &&
       matcher.classifyButton(btn, labels, {
         document,
         autoOpenViewAll: settings.autoOpenViewAll
-      }) !== null;
+      }) !== null
+    );
+  }
 
-    if (!stillMountedAndEnabled) {
-      safeSendMessage(MESSAGE_TYPES.CONFIRM_ACTION, { actionId: action.id });
+  function checkPendingConfirmations(forceExpiredOnly) {
+    if (confirmingActions.size === 0 || contextInvalidated) return;
+    const labels = matcher.buildLabelSets(settings.customLabels);
+    const now = Date.now();
+
+    for (const [id, entry] of Array.from(confirmingActions.entries())) {
+      const stillActive = isActionButtonStillActive(entry.button, labels);
+      if (!stillActive) {
+        clearTimer(entry.timerId);
+        confirmingActions.delete(id);
+        safeSendMessage(MESSAGE_TYPES.CONFIRM_ACTION, { actionId: id });
+      } else if (forceExpiredOnly || now - entry.clickedAt >= CONFIRM_DELAY_MS) {
+        clearTimer(entry.timerId);
+        confirmingActions.delete(id);
+        safeSendMessage(MESSAGE_TYPES.ACTION_STILL_VISIBLE, { actionId: id });
+        showToast('Prompt still visible after click', 'warn');
+      }
+    }
+  }
+
+  function verifyConfirmationById(actionId) {
+    const entry = confirmingActions.get(actionId);
+    if (!entry || contextInvalidated) return;
+    entry.timerId = null;
+
+    const labels = matcher.buildLabelSets(settings.customLabels);
+    const stillActive = isActionButtonStillActive(entry.button, labels);
+    confirmingActions.delete(actionId);
+
+    if (!stillActive) {
+      safeSendMessage(MESSAGE_TYPES.CONFIRM_ACTION, { actionId });
     } else {
-      safeSendMessage(MESSAGE_TYPES.ACTION_STILL_VISIBLE, { actionId: action.id });
+      safeSendMessage(MESSAGE_TYPES.ACTION_STILL_VISIBLE, { actionId });
       showToast('Prompt still visible after click', 'warn');
     }
 
-    activeAction = null;
     if (settings.enabled && isMeetingPath(location.pathname)) {
       scheduleScan();
     }
   }
 
-  function executeActiveAction() {
+  function executeQueuedAction() {
     actionTimer = null;
-    const action = activeAction;
+    const action = queuedAction;
+    queuedAction = null;
     if (!action || contextInvalidated) return;
 
     if (!settings.enabled || !isMeetingPath(location.pathname)) {
@@ -391,20 +450,17 @@
     }
 
     if (!action.button || action.button.isConnected === false) {
-      activeAction = null;
       scheduleScan();
       return;
     }
 
     if (isCoolingDown(action.button, action.kind)) {
-      activeAction = null;
       scheduleScan();
       return;
     }
 
     const labels = matcher.buildLabelSets(settings.customLabels);
     if (!matcher.isVisibleElement(action.button, window, { allowZeroOpacity: isTabHidden() })) {
-      activeAction = null;
       scheduleScan();
       return;
     }
@@ -413,16 +469,14 @@
       autoOpenViewAll: settings.autoOpenViewAll
     });
     if (!recheck || recheck.kind !== action.kind) {
-      activeAction = null;
       scheduleScan();
       return;
     }
 
     lastClickedAt.set(action.button, Date.now());
     try {
-      action.button.click();
+      simulateButtonClick(action.button);
     } catch (err) {
-      activeAction = null;
       const friendly = formatFriendlyError(err);
       safeSendMessage(MESSAGE_TYPES.REPORT_ERROR, {
         code: 'click_failed',
@@ -437,7 +491,6 @@
     if (action.kind === 'viewAll') {
       safeSendMessage(MESSAGE_TYPES.REPORT_VIEW_ALL, {});
       showToast('Opening waiting list', 'info');
-      activeAction = null;
       if (isTabHidden()) {
         scheduleScanImmediate();
       } else {
@@ -446,14 +499,22 @@
       return;
     }
 
-    action.phase = 'confirming';
     safeSendMessage(MESSAGE_TYPES.REPORT_ACTION, {
       actionId: action.id,
       kind: action.kind,
       count: action.count
     });
     showToast(formatActionMessage(action.kind, action.count), 'success');
-    confirmTimer = setTimeout(() => verifyConfirmation(action), CONFIRM_DELAY_MS);
+
+    // Track confirmation independently so a throttled confirmTimer NEVER blocks admitting others.
+    const timerId = setTimeout(() => verifyConfirmationById(action.id), CONFIRM_DELAY_MS);
+    confirmingActions.set(action.id, {
+      id: action.id,
+      kind: action.kind,
+      button: action.button,
+      clickedAt: Date.now(),
+      timerId
+    });
   }
 
   function pickNextAction(actions) {
@@ -470,7 +531,9 @@
     if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) {
       return;
     }
-    if (activeAction) return;
+    // Always settle any pending confirmations immediately (even if setTimeout was throttled).
+    checkPendingConfirmations(false);
+    if (queuedAction) return;
 
     const hidden = isTabHidden();
     const actions = matcher.findAdmitActions(document, {
@@ -483,13 +546,12 @@
     const next = pickNextAction(actions);
     if (next) {
       clearUiWarningTimer();
-      activeAction = {
+      queuedAction = {
         id: createActionId(next.kind === 'admitAll' ? 'all' : next.kind === 'viewAll' ? 'va' : 'adm'),
         kind: next.kind,
         button: next.button,
         count: next.count,
-        container: next.container,
-        phase: 'queued'
+        container: next.container
       };
 
       // Bypass Chrome background-tab timer throttling when the host is in another tab/window.
@@ -500,9 +562,9 @@
           : settings.delayMs;
 
       if (delay === 0) {
-        executeActiveAction();
+        executeQueuedAction();
       } else {
-        actionTimer = setTimeout(executeActiveAction, delay);
+        actionTimer = setTimeout(executeQueuedAction, delay);
       }
       return;
     }
@@ -526,7 +588,7 @@
       if (uiWarningTimer === null && lastReportedState !== TAB_STATES.UI_WARNING) {
         uiWarningTimer = setTimeout(() => {
           uiWarningTimer = null;
-          if (!settings.enabled || !isMeetingPath(location.pathname) || activeAction) return;
+          if (!settings.enabled || !isMeetingPath(location.pathname) || queuedAction) return;
           const retry = matcher.findAdmitActions(document, {
             window,
             customLabels: settings.customLabels,
@@ -552,7 +614,7 @@
 
   function scheduleScan() {
     if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) return;
-    if (activeAction) return;
+    if (queuedAction) return;
 
     if (isTabHidden()) {
       scheduleScanImmediate();

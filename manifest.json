@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Meet Auto Admit",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Automatically admits participants who ask to join your Google Meet class, even in background tabs or while screen sharing. Local processing, no external tracking.",
   "minimum_chrome_version": "102",
   "permissions": ["storage", "activeTab", "alarms"],

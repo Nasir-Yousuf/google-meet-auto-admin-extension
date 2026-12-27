@@ -62,13 +62,12 @@
     return false;
   }
 
-  function isVisibleElement(el, win, options) {
-    if (!el) return false;
-    if (el.isConnected === false) return false;
-    const opts = options || {};
-    const view = win || global;
-    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
-      return false;
+  function isHiddenByStyleOrAttr(el, view, allowZeroOpacity) {
+    if (!el) return true;
+    if (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) return true;
+    if (typeof el.getAttribute === 'function') {
+      const ariaHidden = el.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.toLowerCase() === 'true') return true;
     }
     if (typeof view.getComputedStyle === 'function') {
       const style = view.getComputedStyle(el);
@@ -76,12 +75,40 @@
         style &&
         (style.display === 'none' ||
           style.visibility === 'hidden' ||
-          (!opts.allowZeroOpacity && style.opacity === '0') ||
+          (!allowZeroOpacity && style.opacity === '0') ||
           style.pointerEvents === 'none')
       ) {
-        return false;
+        return true;
       }
     }
+    return false;
+  }
+
+  function isVisibleElement(el, win, options) {
+    if (!el) return false;
+    if (el.isConnected === false) return false;
+    const opts = options || {};
+    const allowZeroOpacity = Boolean(opts.allowZeroOpacity);
+    const view = win || global;
+
+    if (isHiddenByStyleOrAttr(el, view, allowZeroOpacity)) {
+      return false;
+    }
+
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+      // In minimized/occluded Chrome windows, painting can pause and report empty rects
+      // even for active buttons. Verify ancestors aren't hidden before allowing it.
+      if (!allowZeroOpacity) return false;
+      let cur = el.parentElement;
+      let depth = 0;
+      while (cur && depth < 14) {
+        if (isHiddenByStyleOrAttr(cur, view, true)) return false;
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      return true;
+    }
+
     return true;
   }
 

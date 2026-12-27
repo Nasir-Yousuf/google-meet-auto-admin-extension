@@ -302,3 +302,25 @@ test('allowZeroOpacity allows background-tab fade-in Admit buttons without allow
   assert.equal(bgActions.length, 1);
   assert.equal(bgActions[0].button, fadeBtn);
 });
+
+test('minimized-tab empty rects still match unless hidden by ancestor style', () => {
+  const unPaintedBtn = makeElement({ tag: 'BUTTON', text: 'Admit', visible: false });
+  const visibleDialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), unPaintedBtn]
+  });
+
+  const hiddenAncestorBtn = makeElement({ tag: 'BUTTON', text: 'Admit', visible: false });
+  const hiddenAncestor = makeElement({
+    tag: 'DIV',
+    style: { display: 'none' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), hiddenAncestorBtn]
+  });
+
+  const doc = makeDocument([visibleDialog, hiddenAncestor]);
+  assert.equal(matcher.findAdmitActions(doc, { allowZeroOpacity: false }).length, 0);
+  const bg = matcher.findAdmitActions(doc, { allowZeroOpacity: true });
+  assert.equal(bg.length, 1);
+  assert.equal(bg[0].button, unPaintedBtn);
+});

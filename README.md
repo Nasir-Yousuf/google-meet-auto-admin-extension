@@ -9,7 +9,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/Manifest-V3-4F46E5?style=flat-square" alt="Manifest V3" />
-    <img src="https://img.shields.io/badge/Version-1.2.0-16A34A?style=flat-square" alt="Version 1.2.0" />
+    <img src="https://img.shields.io/badge/Version-1.2.1-16A34A?style=flat-square" alt="Version 1.2.1" />
     <img src="https://img.shields.io/badge/Chrome-102%2B-4285F4?style=flat-square" alt="Chrome 102+" />
     <img src="https://img.shields.io/badge/Dependencies-0-64748B?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/Privacy-Local%20Only-15803D?style=flat-square" alt="Local Only" />
@@ -166,7 +166,11 @@ What the **28 automated tests** cover:
 
 ## Troubleshooting
 
-- **Not triggering while in another window / screen sharing:** Turn on **Keep People panel open** in Quick Settings, pin the Google Meet tab, and add `meet.google.com` to **Always keep these sites active** under `chrome://settings/performance`. Note that extensions run per Chrome profile — install it in the profile hosting the Meet call.
+- **Not triggering when Chrome is minimized / out of Chrome / screen sharing:**
+  1. Turn on **Keep People panel open** in Quick Settings.
+  2. Avoid minimizing the Chrome window hosting Meet (keep it open behind another window), because Chrome's **Native Window Occlusion** pauses rendering in minimized windows.
+  3. If you must minimize Chrome, close Chrome and append `--disable-backgrounding-occluded-windows` to the end of your Chrome shortcut's **Target** field (Windows: Right-click Chrome shortcut → Properties → Target).
+  4. Pin the Meet tab and add `meet.google.com` to **Always keep these sites active** under `chrome://settings/performance`. Note that extensions run per Chrome profile — install it in the profile hosting the Meet call.
 - **Extension does not click Admit:** Confirm you are the meeting host/co-host, the badge is green **`ON`**, and the popup says **`In Google Meet`**. Refresh the Meet tab after reloading the extension.
 - **“Check UI” status warning:** A join prompt appeared without a recognized button. If Meet is set to a non-English language, add matching button text under **Settings → Custom language labels**.
 - **“Extension was updated” message:** Reload the open Google Meet tab so the fresh content script connects to the service worker.

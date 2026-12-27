@@ -233,6 +233,8 @@ async function handleMessage(type, payload, sender) {
 
       await storageSet(chrome.storage.local, updates);
       updateBadge(nextSettings.enabled);
+      if (nextSettings.enabled) startBackgroundPulse();
+      else stopBackgroundPulse();
       return { ok: true, settings: nextSettings };
     }
 
@@ -424,6 +426,7 @@ async function handleMessage(type, payload, sender) {
         rec.note = payload.note;
         rec.updatedAt = now;
         await writeSessionState(session);
+        if (payload.isMeetPage) startBackgroundPulse();
       }
 
       if (payload.logEvent && payload.note) {
@@ -544,6 +547,8 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 const KEEPALIVE_ALARM = 'meet-auto-admit-keepalive';
+const PULSE_INTERVAL_MS = 2500;
+let pulseTimer = null;
 
 function ensureKeepAliveAlarm() {
   if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
@@ -554,16 +559,40 @@ function ensureKeepAliveAlarm() {
   }
 }
 
+function stopBackgroundPulse() {
+  if (pulseTimer !== null) {
+    clearInterval(pulseTimer);
+    pulseTimer = null;
+  }
+}
+
+function startBackgroundPulse() {
+  if (pulseTimer !== null || typeof setInterval !== 'function') return;
+  pulseTimer = setInterval(() => {
+    pingActiveMeetTabs().catch(() => {});
+  }, PULSE_INTERVAL_MS);
+}
+
 async function pingActiveMeetTabs() {
   const { settings } = await readLocalState();
-  if (!settings.enabled) return;
+  if (!settings.enabled) {
+    stopBackgroundPulse();
+    return;
+  }
   const session = await readSessionState();
-  if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return;
-
+  const meetTabIds = [];
   for (const [key, rec] of Object.entries(session.tabsById)) {
     if (!rec || !rec.isMeetPage) continue;
     const tabId = Number(key);
-    if (!Number.isInteger(tabId) || tabId < 0) continue;
+    if (Number.isInteger(tabId) && tabId >= 0) meetTabIds.push(tabId);
+  }
+  if (meetTabIds.length === 0) {
+    stopBackgroundPulse();
+    return;
+  }
+  if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return;
+
+  for (const tabId of meetTabIds) {
     try {
       chrome.tabs.sendMessage(tabId, { type: MESSAGE_TYPES.SCAN_NOW, payload: {} }, () => {
         // Ignore tabs where the content script is not attached or was closed.
@@ -578,12 +607,14 @@ async function pingActiveMeetTabs() {
 if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm && alarm.name === KEEPALIVE_ALARM) {
+      startBackgroundPulse();
       pingActiveMeetTabs().catch(() => {});
     }
   });
 }
 
 ensureKeepAliveAlarm();
+startBackgroundPulse();
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && changes.enabled) {

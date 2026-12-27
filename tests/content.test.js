@@ -98,6 +98,8 @@ function createContentEnv({ pathname = '/abc-defg-hij', initialLocal = {}, doc =
     Boolean,
     RegExp,
     Error,
+    PointerEvent: class FakePointerEvent { constructor(type, opts) { this.type = type; this.opts = opts; } },
+    MouseEvent: class FakeMouseEvent { constructor(type, opts) { this.type = type; this.opts = opts; } },
     setTimeout: fakeSetTimeout,
     clearTimeout: fakeClearTimeout,
     setInterval: fakeSetInterval,
@@ -341,4 +343,61 @@ test('keepPeoplePanelOpen opens a collapsed People button even with no waiting b
   // Subsequent polls must NOT click it again now that aria-expanded="true"
   env.advanceTimers(15000);
   assert.equal(peopleBtn.clickCount, 1);
+});
+
+test('does not deadlock when confirmTimer is throttled and dispatches Wiz pointer/mouse sequence', async () => {
+  const doc = makeDocument();
+  doc.hidden = true;
+  doc.addEventListener = () => {};
+
+  const events = [];
+  function attachEventLog(el, label) {
+    el.dispatchEvent = (ev) => {
+      events.push(`${label}:${ev.type}`);
+      return true;
+    };
+  }
+
+  const a1 = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => { events.push('a1:click'); a1.remove(); } });
+  const a2 = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => { events.push('a2:click'); a2.remove(); } });
+  attachEventLog(a1, 'a1');
+  attachEventLog(a2, 'a2');
+
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Two people want to join' }), a1]
+  });
+  doc.body.appendChild(dialog);
+
+  // Inject fake PointerEvent/MouseEvent constructors into content.js sandbox via test helper
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 400, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Trigger observer -> clicks a1 immediately without waiting for confirmTimer!
+  env.observers[0].trigger([dialog]);
+  await flushMicrotasks();
+  assert.equal(a1.clickCount, 1);
+
+  // Now Student 2 arrives BEFORE confirmTimer (1200ms) has fired (simulating minimized throttling!)
+  dialog.appendChild(a2);
+  env.observers[0].trigger([a2]);
+  await flushMicrotasks();
+
+  // Both a2 clicked AND a1 confirmed via non-blocking checkPendingConfirmations!
+  assert.equal(a2.clickCount, 1);
+  assert.deepEqual(events.slice(0, 5), [
+    'a1:pointerdown',
+    'a1:mousedown',
+    'a1:pointerup',
+    'a1:mouseup',
+    'a1:click'
+  ]);
+  env.observers[0].trigger([dialog]);
+  await flushMicrotasks();
+  const confirms = env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.CONFIRM_ACTION);
+  assert.equal(confirms.length, 2);
 });
