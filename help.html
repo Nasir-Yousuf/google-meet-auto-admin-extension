@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Meet Auto Admit — Help &amp; Documentation</title>
+    <link rel="stylesheet" href="help.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="header">
+        <div class="logo-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+        </div>
+        <div>
+          <h1>Meet Auto Admit</h1>
+          <p class="subtitle">Local help, settings reference, and troubleshooting</p>
+        </div>
+      </header>
+
+      <section class="card">
+        <h2>How it works</h2>
+        <p>
+          Meet Auto Admit monitors your open Google Meet tab while you host a class. When someone
+          requests to join, it prioritizes <strong>Admit all</strong> when available, opens
+          collapsed <strong>View all</strong> prompts when enabled, and otherwise admits waiting
+          participants one at a time.
+        </p>
+        <p class="callout">
+          <strong>Action performed vs. Confirmed:</strong> Google Meet does not send a server-side
+          join receipt to extensions. An <em>action performed</em> counts each admission button click.
+          It becomes <em>confirmed</em> when the join button or prompt clears from the page after
+          clicking.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Settings reference</h2>
+        <dl class="ref-list">
+          <div>
+            <dt>Auto-Admit toggle</dt>
+            <dd>Immediately enables or pauses all DOM scanning and cancels any queued clicks.</dd>
+          </div>
+          <div>
+            <dt>Admission delay</dt>
+            <dd>Controls how long the extension waits after detecting a button before clicking it.</dd>
+          </div>
+          <div>
+            <dt>Auto-open waiting list</dt>
+            <dd>Opens grouped <em>View all</em> prompts inside join notifications so Admit all becomes visible.</dd>
+          </div>
+          <div>
+            <dt>Toast notifications</dt>
+            <dd>Shows a subtle, privacy-safe corner toast inside Meet when an admission action fires.</dd>
+          </div>
+          <div>
+            <dt>Appearance</dt>
+            <dd>Follows your system theme (Auto), or pins Light or Dark mode for the popup and toast.</dd>
+          </div>
+          <div>
+            <dt>Custom language labels</dt>
+            <dd>Add comma-separated button text matching your Google Meet display language (e.g., Bangla, Hindi, Spanish, French).</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="card">
+        <h2>Permissions &amp; privacy</h2>
+        <ul>
+          <li><strong><code>storage</code></strong> — saves your settings, counters, and privacy-safe activity locally.</li>
+          <li><strong><code>activeTab</code></strong> — displays whether the tab you opened the popup on is a Google Meet room.</li>
+          <li><strong>Host scope</strong> — content script runs strictly on <code>https://meet.google.com/*</code>.</li>
+          <li><strong>No participant names stored</strong> — activity logs record only counts, statuses, and timestamps. Zero analytics, tracking, or external requests.</li>
+        </ul>
+      </section>
+
+      <section class="card">
+        <h2>Troubleshooting &amp; tips</h2>
+        <ul>
+          <li><strong>Keep the host tab open:</strong> Chrome can pause discarded tabs. Keep your Meet tab open while teaching.</li>
+          <li><strong>“Check UI” warning:</strong> A join prompt was detected without a recognized button. If your Meet UI is non-English, add custom labels in Settings. Google Meet updates can also change button labels.</li>
+          <li><strong>After updating the extension:</strong> Click refresh on <em>Meet Auto Admit</em> at <code>chrome://extensions</code> and reload your open Meet tab.</li>
+          <li><strong>Built-in Meet alternative:</strong> Check <em>Host controls → Meeting access → Open</em> in Google Meet if your account offers it, allowing link holders to enter without knocking.</li>
+        </ul>
+      </section>
+
+      <footer class="footer">
+        Meet Auto Admit · Local processing · No external tracking
+      </footer>
+    </div>
+  </body>
+</html>

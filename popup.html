@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Meet Auto Admit</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Header -->
+      <header class="header">
+        <div class="brand">
+          <div class="logo-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-row">
+              <h1>Meet Auto Admit</h1>
+              <span id="headerBadge" class="status-pill is-on">
+                <span class="pill-dot" aria-hidden="true"></span>
+                <span id="headerBadgeText">Active</span>
+              </span>
+            </div>
+            <p class="subtitle">Google Meet host helper</p>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button type="button" id="themeQuickBtn" class="icon-btn" title="Switch light/dark theme" aria-label="Switch theme">
+            <svg id="themeIconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden>
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+          </button>
+
+          <button type="button" id="navToggleBtn" class="icon-btn" title="Open settings" aria-label="Open settings" aria-expanded="false">
+            <svg id="navIconSettings" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <svg id="navIconBack" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Global error banner -->
+      <div id="errorBanner" class="error-banner" role="alert" hidden>
+        <svg class="banner-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span id="errorBannerText" class="banner-text"></span>
+        <button type="button" id="dismissErrorBtn" class="banner-close" aria-label="Dismiss message">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- OVERVIEW VIEW -->
+      <main id="overviewView" class="view">
+        <!-- Main automation card -->
+        <section id="heroCard" class="hero-card is-active">
+          <div class="hero-left">
+            <div class="hero-status-line">
+              <span id="pulseDot" class="live-dot" aria-hidden="true"></span>
+              <span id="heroTitle" class="hero-title">Automation is active</span>
+            </div>
+            <p id="heroSubtitle" class="hero-subtitle">Checking active tab…</p>
+          </div>
+          <label class="switch" aria-label="Toggle automatic admission">
+            <input type="checkbox" id="enabledToggle" />
+            <span class="slider"></span>
+          </label>
+        </section>
+
+        <!-- Statistics strip -->
+        <section class="stats-grid" aria-label="Admission statistics">
+          <div class="stat-card" title="Total admission button clicks performed across all sessions. Confirmed counts clicks where the prompt cleared.">
+            <span class="stat-label">Total actions</span>
+            <strong id="totalActionsEl" class="stat-value">0</strong>
+            <span id="totalConfirmedEl" class="stat-meta">0 confirmed</span>
+          </div>
+          <div class="stat-card" title="Admission actions performed since your browser started.">
+            <span class="stat-label">This session</span>
+            <strong id="sessionActionsEl" class="stat-value">0</strong>
+            <span id="sessionConfirmedEl" class="stat-meta">0 confirmed</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Status</span>
+            <strong id="statusValueEl" class="stat-status">Waiting</strong>
+            <span id="tabContextEl" class="stat-meta">Standby</span>
+          </div>
+        </section>
+
+        <!-- Quick Settings -->
+        <section class="section">
+          <h2 class="section-title">Quick settings</h2>
+          <div class="card list-card">
+            <div class="list-row">
+              <div class="row-label">
+                <svg class="row-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+                <label for="delaySelect">Admission delay</label>
+              </div>
+              <select id="delaySelect" class="compact-select">
+                <option value="0">Instant (0 ms)</option>
+                <option value="400">Fast (0.4 s)</option>
+                <option value="1000">1 second</option>
+                <option value="2000">2 seconds</option>
+              </select>
+            </div>
+
+            <label class="list-row is-clickable" for="viewAllToggle">
+              <div class="row-label">
+                <svg class="row-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                </svg>
+                <span>Auto-open waiting list</span>
+              </div>
+              <span class="mini-switch">
+                <input type="checkbox" id="viewAllToggle" />
+                <span class="mini-slider"></span>
+              </span>
+            </label>
+
+            <label class="list-row is-clickable" for="toastToggle">
+              <div class="row-label">
+                <svg class="row-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                </svg>
+                <span>Toast notifications</span>
+              </div>
+              <span class="mini-switch">
+                <input type="checkbox" id="toastToggle" />
+                <span class="mini-slider"></span>
+              </span>
+            </label>
+
+            <div class="list-row">
+              <div class="row-label">
+                <svg class="row-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 3v18" />
+                  <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" fill-opacity="0.16" stroke="none" />
+                </svg>
+                <span>Appearance</span>
+              </div>
+              <div class="segmented" role="radiogroup" aria-label="Appearance theme">
+                <button type="button" class="seg-btn" data-theme-choice="system" role="radio" aria-checked="false">Auto</button>
+                <button type="button" class="seg-btn" data-theme-choice="light" role="radio" aria-checked="false">Light</button>
+                <button type="button" class="seg-btn" data-theme-choice="dark" role="radio" aria-checked="false">Dark</button>
+              </div>
+            </div>
+
+            <button type="button" id="openLabelsBtn" class="list-row is-button">
+              <div class="row-label">
+                <svg class="row-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="m5 8 6 6" />
+                  <path d="m4 14 6-6 2-3" />
+                  <path d="M2 5h12" />
+                  <path d="M7 2h1" />
+                  <path d="m22 22-5-10-5 10" />
+                  <path d="M14 18h6" />
+                </svg>
+                <span>Custom language labels</span>
+              </div>
+              <div class="row-trailing">
+                <span id="customLabelCountEl" class="count-chip">Default</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+              </div>
+            </button>
+          </div>
+        </section>
+
+        <!-- Activity section -->
+        <section class="section">
+          <div class="section-head">
+            <h2 class="section-title">Activity</h2>
+            <button type="button" id="quickResetBtn" class="ghost-link">Reset counts</button>
+          </div>
+          <div class="card activity-card">
+            <div id="activityEmpty" class="activity-empty">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+              <span id="activityEmptyText">No waiting participants detected yet.</span>
+            </div>
+            <ul id="activityList" class="activity-list" hidden></ul>
+          </div>
+        </section>
+      </main>
+
+      <!-- SETTINGS VIEW -->
+      <main id="settingsView" class="view" hidden>
+        <section class="section">
+          <h2 class="section-title">Custom language labels</h2>
+          <div class="card form-card">
+            <p class="form-hint">
+              Add comma-separated button text if your Google Meet interface uses another language.
+            </p>
+            <label class="field">
+              <span>Admit</span>
+              <input type="text" id="customAdmitInput" placeholder="e.g. admitir, স্বীকার করুন" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>Admit all</span>
+              <input type="text" id="customAdmitAllInput" placeholder="e.g. admitir a todos" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>View all</span>
+              <input type="text" id="customViewAllInput" placeholder="e.g. ver todos" autocomplete="off" />
+            </label>
+            <div class="form-actions">
+              <button type="button" id="saveLabelsBtn" class="primary-btn">Save labels</button>
+              <span id="labelsFeedback" class="feedback-text" aria-live="polite"></span>
+            </div>
+            <p id="labelsWarnings" class="warning-text" hidden></p>
+          </div>
+        </section>
+
+        <section class="section">
+          <h2 class="section-title">Data &amp; counters</h2>
+          <div class="card list-card">
+            <div class="list-row">
+              <div class="row-stack">
+                <span class="row-strong">Reset session count</span>
+                <span class="row-sub">Clears counts from this browser session</span>
+              </div>
+              <button type="button" id="resetSessionBtn" class="subtle-btn">Reset</button>
+            </div>
+            <div class="list-row">
+              <div class="row-stack">
+                <span class="row-strong">Reset total count</span>
+                <span class="row-sub">Resets lifetime actions and confirmed totals</span>
+              </div>
+              <button type="button" id="resetTotalBtn" class="subtle-btn">Reset</button>
+            </div>
+            <div class="list-row">
+              <div class="row-stack">
+                <span class="row-strong">Clear activity log</span>
+                <span class="row-sub">Removes recent entries and last error</span>
+              </div>
+              <button type="button" id="clearActivityBtn" class="subtle-btn is-danger">Clear</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="section">
+          <h2 class="section-title">Diagnostics</h2>
+          <div class="card diag-card">
+            <div class="diag-row">
+              <span class="diag-key">Active tab</span>
+              <span id="diagTabEl" class="diag-val">Checking…</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Last error</span>
+              <span id="diagErrorEl" class="diag-val">None</span>
+            </div>
+            <p class="form-hint diag-note">
+              Confirmed means the join prompt cleared after clicking. Google Meet does not expose server-side join receipts to extensions.
+            </p>
+          </div>
+        </section>
+      </main>
+
+      <!-- Footer -->
+      <footer class="footer">
+        <div class="footer-meta">
+          <span id="versionLabel">v1.1.0</span>
+          <span aria-hidden="true">·</span>
+          <button type="button" id="helpBtn" class="footer-link">Help &amp; docs</button>
+        </div>
+        <span class="privacy-note">Local processing · No external tracking</span>
+      </footer>
+    </div>
+
+    <script src="shared.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>
