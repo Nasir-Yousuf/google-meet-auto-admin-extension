@@ -39,7 +39,7 @@
             </svg>
           </button>
 
-          <button type="button" id="navToggleBtn" class="icon-btn" title="Open settings" aria-label="Open settings" aria-expanded="false">
+          <button type="button" id="navToggleBtn" class="icon-btn" title="Open settings & diagnostics" aria-label="Open settings" aria-expanded="false">
             <svg id="navIconSettings" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
@@ -91,8 +91,8 @@
             <strong id="totalActionsEl" class="stat-value">0</strong>
             <span id="totalConfirmedEl" class="stat-meta">0 confirmed</span>
           </div>
-          <div class="stat-card" title="Admission actions performed since your browser started.">
-            <span class="stat-label">This session</span>
+          <div class="stat-card" title="Admission actions performed in this session (tab-specific when viewing a Meet tab).">
+            <span id="sessionLabelEl" class="stat-label">This session</span>
             <strong id="sessionActionsEl" class="stat-value">0</strong>
             <span id="sessionConfirmedEl" class="stat-meta">0 confirmed</span>
           </div>
@@ -101,6 +101,15 @@
             <strong id="statusValueEl" class="stat-status">Waiting</strong>
             <span id="tabContextEl" class="stat-meta">Standby</span>
           </div>
+        </section>
+
+        <!-- Active Meet tabs (shown when 1+ Meet tabs are open) -->
+        <section id="meetTabsSection" class="section" hidden>
+          <div class="section-head">
+            <h2 class="section-title">Active Meet tabs</h2>
+            <button type="button" id="openDiagQuickBtn" class="ghost-link">Diagnostics</button>
+          </div>
+          <div class="card list-card" id="meetTabsList"></div>
         </section>
 
         <!-- Quick Settings -->
@@ -226,6 +235,73 @@
       <!-- SETTINGS VIEW -->
       <main id="settingsView" class="view" hidden>
         <section class="section">
+          <h2 class="section-title">Background defaults</h2>
+          <div class="card list-card">
+            <label class="list-row is-clickable" for="defaultEnabledToggle">
+              <div class="row-stack">
+                <span class="row-strong">Default for new meetings</span>
+                <span class="row-sub">Each Meet tab can still be toggled independently</span>
+              </div>
+              <span class="mini-switch">
+                <input type="checkbox" id="defaultEnabledToggle" />
+                <span class="mini-slider"></span>
+              </span>
+            </label>
+          </div>
+        </section>
+
+        <section id="diagnosticsSection" class="section">
+          <div class="section-head">
+            <h2 class="section-title">Background diagnostics</h2>
+            <div class="head-actions">
+              <button type="button" id="recoverTabBtn" class="ghost-link">Check / recover</button>
+              <button type="button" id="clearDiagBtn" class="ghost-link">Clear log</button>
+            </div>
+          </div>
+          <div class="card diag-card">
+            <div class="diag-row">
+              <span class="diag-key">Meet tab detected</span>
+              <span id="diagMeetDetectedEl" class="diag-val">No</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Automation enabled</span>
+              <span id="diagEnabledEl" class="diag-val">Checking…</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Content script connected</span>
+              <span id="diagConnectedEl" class="diag-val">No</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">DOM observer initialized</span>
+              <span id="diagObserverEl" class="diag-val">No</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Last DOM observation</span>
+              <span id="diagLastObsEl" class="diag-val">Never</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Last admission action</span>
+              <span id="diagLastActionEl" class="diag-val">None</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Background tab status</span>
+              <span id="diagBgStatusEl" class="diag-val">Unknown</span>
+            </div>
+            <div class="diag-row">
+              <span class="diag-key">Last error</span>
+              <span id="diagErrorEl" class="diag-val">None</span>
+            </div>
+            <div class="diag-log-wrap">
+              <div id="diagLogEmpty" class="diag-log-empty">No diagnostic events yet.</div>
+              <ul id="diagLogList" class="diag-log-list" hidden></ul>
+            </div>
+            <p class="form-hint diag-note">
+              Confirmed means the join prompt cleared after clicking. Diagnostic logs exclude participant names, emails, and meeting URLs.
+            </p>
+          </div>
+        </section>
+
+        <section class="section">
           <h2 class="section-title">Custom language labels</h2>
           <div class="card form-card">
             <p class="form-hint">
@@ -277,31 +353,16 @@
             </div>
           </div>
         </section>
-
-        <section class="section">
-          <h2 class="section-title">Diagnostics</h2>
-          <div class="card diag-card">
-            <div class="diag-row">
-              <span class="diag-key">Active tab</span>
-              <span id="diagTabEl" class="diag-val">Checking…</span>
-            </div>
-            <div class="diag-row">
-              <span class="diag-key">Last error</span>
-              <span id="diagErrorEl" class="diag-val">None</span>
-            </div>
-            <p class="form-hint diag-note">
-              Confirmed means the join prompt cleared after clicking. Google Meet does not expose server-side join receipts to extensions.
-            </p>
-          </div>
-        </section>
       </main>
 
       <!-- Footer -->
       <footer class="footer">
         <div class="footer-meta">
-          <span id="versionLabel">v1.2.1</span>
+          <span id="versionLabel">v1.3.0</span>
           <span aria-hidden="true">·</span>
           <button type="button" id="helpBtn" class="footer-link">Help &amp; docs</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" id="footerDiagBtn" class="footer-link">Diagnostics</button>
         </div>
         <span class="privacy-note">Local processing · No external tracking</span>
       </footer>

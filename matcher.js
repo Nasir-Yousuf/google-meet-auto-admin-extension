@@ -25,7 +25,8 @@
     /\b(wants?\s+to\s+join|want\s+to\s+join|asking\s+to\s+join|asked\s+to\s+join|request(?:s|ed|ing)?\s+to\s+join|waiting\s+to\s+join|waiting\s+to\s+be\s+admitted|waiting\s+in\s+(?:the\s+)?lobby|someone\s+wants?\s+to\s+join|knocking)\b/i;
 
   const PEOPLE_BUTTON_RE = /\b(people|show everyone|participants?)\b/i;
-  const PEOPLE_WAITING_RE = /\b(waiting|asking|knock(?:ing)?|requests?|admit)\b/i;
+  const PEOPLE_WAITING_RE =
+    /\b(waiting|asking|knock(?:ing)?|requests?|admit|wants?\s+to\s+join|join\s+requests?|in\s+(?:the\s+)?lobby|lobby|people\s+waiting)\b/i;
   const PEOPLE_BLOCKED_RE = /\b(settings|host|remove|mute|pin|chat|activities|tools|layout|effects|captions|present|share|leave|record|more options)\b/i;
 
   const DENY_SIBLING_RE = /\b(deny|decline|reject|dismiss|ignore)\b/i;
@@ -33,6 +34,8 @@
   const PANEL_LABEL_RE = /\b(people|show everyone|waiting|join|participants?|admit|requests?|lobby)\b/i;
   const ICON_CLASS_RE =
     /(google-material-icons|google-symbols|material-icons|material-symbols|mat-icon)/i;
+
+  const MAX_ANCESTOR_VISIBILITY_DEPTH = 40;
 
   function normalizeText(value) {
     return shared.normalizeText(value);
@@ -45,6 +48,12 @@
       admitAll: new Set([...BUILTIN_LABELS.admitAll, ...custom.admitAll]),
       viewAll: new Set([...BUILTIN_LABELS.viewAll, ...custom.viewAll])
     };
+  }
+
+  function isZeroOpacity(opacityValue) {
+    if (opacityValue === undefined || opacityValue === null || opacityValue === '') return false;
+    const parsed = parseFloat(String(opacityValue));
+    return Number.isFinite(parsed) && parsed === 0;
   }
 
   function isDisabledButton(el) {
@@ -62,7 +71,7 @@
     return false;
   }
 
-  function isHiddenByStyleOrAttr(el, view, allowZeroOpacity) {
+  function isHiddenByStyleOrAttr(el, view, allowZeroOpacity, isAncestor) {
     if (!el) return true;
     if (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) return true;
     if (typeof el.getAttribute === 'function') {
@@ -71,14 +80,17 @@
     }
     if (typeof view.getComputedStyle === 'function') {
       const style = view.getComputedStyle(el);
-      if (
-        style &&
-        (style.display === 'none' ||
-          style.visibility === 'hidden' ||
-          (!allowZeroOpacity && style.opacity === '0') ||
-          style.pointerEvents === 'none')
-      ) {
-        return true;
+      if (style) {
+        if (style.display === 'none') return true;
+        if (!isAncestor) {
+          if (
+            style.visibility === 'hidden' ||
+            (!allowZeroOpacity && isZeroOpacity(style.opacity)) ||
+            style.pointerEvents === 'none'
+          ) {
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -91,22 +103,26 @@
     const allowZeroOpacity = Boolean(opts.allowZeroOpacity);
     const view = win || global;
 
-    if (isHiddenByStyleOrAttr(el, view, allowZeroOpacity)) {
+    if (isHiddenByStyleOrAttr(el, view, allowZeroOpacity, false)) {
       return false;
     }
 
-    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
-      // In minimized/occluded Chrome windows, painting can pause and report empty rects
-      // even for active buttons. Verify ancestors aren't hidden before allowing it.
-      if (!allowZeroOpacity) return false;
-      let cur = el.parentElement;
-      let depth = 0;
-      while (cur && depth < 14) {
-        if (isHiddenByStyleOrAttr(cur, view, true)) return false;
-        cur = cur.parentElement;
-        depth += 1;
-      }
-      return true;
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0 && !allowZeroOpacity) {
+      return false;
+    }
+
+    // Always reject buttons inside hidden, aria-hidden, or display:none ancestors
+    // (even when getClientRects() is non-empty, as with aria-hidden="true", or empty
+    // in minimized windows). Ancestor pointer-events:none is allowed because overlays
+    // often set pointer-events:auto on the inner dialog/button.
+    let cur = el.parentElement;
+    let depth = 0;
+    while (cur && depth < MAX_ANCESTOR_VISIBILITY_DEPTH) {
+      const tag = (cur.tagName || '').toUpperCase();
+      if (isHiddenByStyleOrAttr(cur, view, true, true)) return false;
+      if (tag === 'BODY' || tag === 'HTML') break;
+      cur = cur.parentElement;
+      depth += 1;
     }
 
     return true;
@@ -313,7 +329,7 @@
   function hasLabeledAdmissionPanel(el) {
     let cur = el.parentElement;
     let depth = 0;
-    while (cur && depth < 10) {
+    while (cur && depth < 12) {
       const tag = (cur.tagName || '').toUpperCase();
       if (tag === 'BODY' || tag === 'HTML') break;
       if (typeof cur.getAttribute === 'function') {
@@ -516,36 +532,38 @@
       }
     }
 
-    if (admitAllMatches.length > 0) {
-      return admitAllMatches.map((match) => ({
-        kind: 'admitAll',
-        button: match.button,
-        count: estimateAdmitAllCount(match.button, admitMatches),
-        container: findAdmissionContainer(match.button)
-      }));
+    const mappedAdmitAll = admitAllMatches.map((match) => ({
+      kind: 'admitAll',
+      button: match.button,
+      count: estimateAdmitAllCount(match.button, admitMatches),
+      container: findAdmissionContainer(match.button)
+    }));
+
+    const mappedAdmit = admitMatches.map((match) => ({
+      kind: 'admit',
+      button: match.button,
+      count: 1,
+      container: findAdmissionContainer(match.button)
+    }));
+
+    const mappedViewAll = viewAllMatches.length > 0
+      ? [
+          {
+            kind: 'viewAll',
+            button: viewAllMatches[0].button,
+            count: 0,
+            container: findAdmissionContainer(viewAllMatches[0].button)
+          }
+        ]
+      : [];
+
+    if (opts.includeFallback) {
+      return [...mappedAdmitAll, ...mappedAdmit, ...mappedViewAll];
     }
 
-    if (admitMatches.length > 0) {
-      return admitMatches.map((match) => ({
-        kind: 'admit',
-        button: match.button,
-        count: 1,
-        container: findAdmissionContainer(match.button)
-      }));
-    }
-
-    if (viewAllMatches.length > 0) {
-      return [
-        {
-          kind: 'viewAll',
-          button: viewAllMatches[0].button,
-          count: 0,
-          container: findAdmissionContainer(viewAllMatches[0].button)
-        }
-      ];
-    }
-
-    return [];
+    if (mappedAdmitAll.length > 0) return mappedAdmitAll;
+    if (mappedAdmit.length > 0) return mappedAdmit;
+    return mappedViewAll;
   }
 
   function hasWaitingAnnouncement(rootDoc, options) {
@@ -556,7 +574,7 @@
     const visOpts = { allowZeroOpacity: true };
 
     const containers = doc.querySelectorAll(
-      '[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [aria-live]'
+      '[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [aria-live], [role="complementary"], aside, [role="region"]'
     );
 
     for (let i = 0; i < containers.length; i += 1) {

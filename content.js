@@ -5,9 +5,24 @@
   const matcher = globalThis.MeetAutoAdmitMatcher;
   if (!shared || !matcher) return;
 
+  // Idempotent injection guard: prevent duplicate observers/listeners if re-injected on recovery.
+  const existingController = globalThis.__meetAutoAdmitController;
+  if (
+    existingController &&
+    typeof existingController.isAlive === 'function' &&
+    existingController.isAlive()
+  ) {
+    if (typeof existingController.refresh === 'function') {
+      existingController.refresh();
+    }
+    return;
+  }
+
   const {
     MESSAGE_TYPES,
     TAB_STATES,
+    TAB_VISIBILITY_STATES,
+    DIAG_EVENTS,
     DEFAULT_SETTINGS,
     SETTINGS_KEYS,
     sanitizeSettings,
@@ -22,20 +37,55 @@
   const PEOPLE_PANEL_COOLDOWN_MS = 8000;
   const KEEP_OPEN_COOLDOWN_MS = 10000;
   const SCAN_THROTTLE_MS = 150;
-  const FALLBACK_POLL_MS = 1500;
+  const FALLBACK_POLL_MS = 3000;
+  const HEARTBEAT_THROTTLE_MS = 15000;
   const CONFIRM_DELAY_MS = 1200;
   const UI_WARNING_DELAY_MS = 2500;
   const TOAST_DURATION_MS = 2800;
+  const MAX_CHAINED_MICROSCANS = 2;
+
+  const OBSERVED_ATTRIBUTES = [
+    'aria-label',
+    'aria-labelledby',
+    'aria-expanded',
+    'aria-hidden',
+    'aria-disabled',
+    'data-badge',
+    'data-tooltip',
+    'title',
+    'hidden',
+    'disabled',
+    'class',
+    'style',
+    'role'
+  ];
+  const MEDIA_NOISE_TAGS = new Set(['SVG', 'PATH', 'VIDEO', 'CANVAS', 'IMG']);
 
   let settings = sanitizeSettings(DEFAULT_SETTINGS);
+  // Start disabled until authoritative state finishes loading (prevents accidental click when OFF).
+  let tabEnabled = false;
+  let stateReady = false;
+  let tabId = null;
+  let hasBackgroundSync = false;
+  let registrationPending = true;
+  let lastWindowFocused = null;
   let lastPath = typeof location !== 'undefined' ? location.pathname : '';
   let lastReportedState = null;
   let lastReportedNote = '';
+  let lastHeartbeatSentAt = 0;
+  let lastDomObservationAt = null;
+  let lastActionAt = null;
+  let lastActionKind = null;
   let contextInvalidated = false;
+  let alive = true;
+  let isFrozen = false;
+  let isScanning = false;
+  let rescanRequested = false;
+  let chainedMicroscans = 0;
 
   const lastClickedAt = new WeakMap();
   let lastPeopleClickAt = 0;
-  let queuedAction = null; // { id, kind, button, count, container }
+  let queuedAction = null; // { id, kind, button, count, container, queuedAt, targetDelayMs }
   const confirmingActions = new Map(); // actionId -> { id, kind, button, clickedAt, timerId }
   let scanTimer = null;
   let microScanQueued = false;
@@ -43,6 +93,8 @@
   let uiWarningTimer = null;
   let pollInterval = null;
   let observer = null;
+  let observedRoot = null;
+  let domReadyListener = null;
 
   let toastHost = null;
   let toastPillEl = null;
@@ -51,7 +103,35 @@
   let toastHideTimer = null;
 
   function isTabHidden() {
-    return typeof document !== 'undefined' && document.hidden === true;
+    if (typeof document === 'undefined') return false;
+    if (document.hidden === true) return true;
+    return document.visibilityState === 'hidden';
+  }
+
+  function isDocumentFocused() {
+    if (typeof document !== 'undefined' && typeof document.hasFocus === 'function') {
+      try {
+        return Boolean(document.hasFocus());
+      } catch {
+        return true;
+      }
+    }
+    return lastWindowFocused;
+  }
+
+  function isBackgroundContext() {
+    return isTabHidden() || isDocumentFocused() === false;
+  }
+
+  function getVisibilityState() {
+    if (isFrozen) return TAB_VISIBILITY_STATES.FROZEN;
+    if (isTabHidden()) return TAB_VISIBILITY_STATES.HIDDEN;
+    if (typeof document !== 'undefined') return TAB_VISIBILITY_STATES.VISIBLE;
+    return TAB_VISIBILITY_STATES.UNKNOWN;
+  }
+
+  function isObserverActive() {
+    return Boolean(observer && observedRoot && observedRoot.isConnected !== false);
   }
 
   function simulateButtonClick(el) {
@@ -218,20 +298,22 @@
     }, TOAST_DURATION_MS);
   }
 
-  function shutdown() {
-    cancelPendingWork();
-    if (observer) {
-      observer.disconnect();
-      observer = null;
+  function clearTimer(id) {
+    if (id !== null) clearTimeout(id);
+    return null;
+  }
+
+  function cancelPendingWork() {
+    scanTimer = clearTimer(scanTimer);
+    microScanQueued = false;
+    rescanRequested = false;
+    actionTimer = clearTimer(actionTimer);
+    uiWarningTimer = clearTimer(uiWarningTimer);
+    queuedAction = null;
+    for (const entry of confirmingActions.values()) {
+      clearTimer(entry.timerId);
     }
-    if (pollInterval !== null) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-    }
-    if (toastHideTimer !== null) {
-      clearTimeout(toastHideTimer);
-      toastHideTimer = null;
-    }
+    confirmingActions.clear();
   }
 
   function handleRuntimeError(err) {
@@ -242,49 +324,53 @@
     }
   }
 
-  function safeSendMessage(type, payload) {
+  function safeSendMessage(type, payload, onResponse) {
     if (contextInvalidated) return;
     try {
-      chrome.runtime.sendMessage({ type, payload }, () => {
+      chrome.runtime.sendMessage({ type, payload }, (response) => {
         if (chrome.runtime && chrome.runtime.lastError) {
           handleRuntimeError(chrome.runtime.lastError.message);
+          if (typeof onResponse === 'function') onResponse(null, chrome.runtime.lastError);
+          return;
         }
+        if (typeof onResponse === 'function') onResponse(response || null, null);
       });
     } catch (err) {
       handleRuntimeError(err);
+      if (typeof onResponse === 'function') onResponse(null, err);
     }
   }
 
-  function reportTabStatus(state, note, logEvent) {
+  function reportDiag(event, message) {
+    safeSendMessage(MESSAGE_TYPES.REPORT_DIAG, {
+      event,
+      message,
+      visibilityState: getVisibilityState(),
+      observerActive: isObserverActive(),
+      ...(lastDomObservationAt ? { lastDomObservationAt } : {})
+    });
+  }
+
+  function reportTabStatus(state, note, logEvent, forceHeartbeat) {
+    const now = Date.now();
     const isMeetPage = isMeetingPath(location.pathname);
-    if (!logEvent && state === lastReportedState && note === lastReportedNote) {
+    const unchanged = state === lastReportedState && note === lastReportedNote;
+    if (!logEvent && unchanged && (!forceHeartbeat || now - lastHeartbeatSentAt < HEARTBEAT_THROTTLE_MS)) {
       return;
     }
     lastReportedState = state;
     lastReportedNote = note;
+    lastHeartbeatSentAt = now;
     safeSendMessage(MESSAGE_TYPES.REPORT_TAB_STATUS, {
       state,
       isMeetPage,
       note,
-      logEvent: Boolean(logEvent)
+      logEvent: Boolean(logEvent),
+      observerActive: isObserverActive(),
+      visibilityState: getVisibilityState(),
+      ...(typeof isDocumentFocused() === 'boolean' ? { windowFocused: isDocumentFocused() } : {}),
+      ...(lastDomObservationAt ? { lastDomObservationAt } : {})
     });
-  }
-
-  function clearTimer(id) {
-    if (id !== null) clearTimeout(id);
-    return null;
-  }
-
-  function cancelPendingWork() {
-    scanTimer = clearTimer(scanTimer);
-    microScanQueued = false;
-    actionTimer = clearTimer(actionTimer);
-    uiWarningTimer = clearTimer(uiWarningTimer);
-    queuedAction = null;
-    for (const entry of confirmingActions.values()) {
-      clearTimer(entry.timerId);
-    }
-    confirmingActions.clear();
   }
 
   function isCoolingDown(button, kind) {
@@ -294,7 +380,7 @@
     return Date.now() - prev < cooldown;
   }
 
-  function loadSettings() {
+  function loadSettingsFromLocal(fallbackEnableFlag) {
     if (contextInvalidated) return;
     try {
       chrome.storage.local.get(SETTINGS_KEYS, (stored) => {
@@ -304,6 +390,10 @@
           return;
         }
         settings = sanitizeSettings(stored);
+        if (fallbackEnableFlag) {
+          tabEnabled = settings.enabled;
+        }
+        stateReady = true;
         applyToastTheme();
         syncAutomationState();
       });
@@ -312,14 +402,57 @@
     }
   }
 
+  function registerWithBackground(reason) {
+    if (contextInvalidated) return;
+    const isMeetPage = isMeetingPath(location.pathname);
+    safeSendMessage(
+      MESSAGE_TYPES.REGISTER_TAB,
+      {
+        isMeetPage,
+        observerActive: isObserverActive(),
+        visibilityState: getVisibilityState(),
+        ...(typeof isDocumentFocused() === 'boolean' ? { windowFocused: isDocumentFocused() } : {}),
+        ...(lastDomObservationAt ? { lastDomObservationAt } : {}),
+        ...(lastActionAt ? { lastActionAt } : {}),
+        ...(lastActionKind ? { lastActionKind } : {}),
+        reason: reason || 'boot'
+      },
+      (response) => {
+        if (contextInvalidated) return;
+        if (response && response.ok === true && typeof response.enabled === 'boolean') {
+          registrationPending = false;
+          hasBackgroundSync = true;
+          if (Number.isInteger(response.tabId)) tabId = response.tabId;
+          if (typeof response.windowFocused === 'boolean') lastWindowFocused = response.windowFocused;
+          if (response.settings && typeof response.settings === 'object') {
+            settings = sanitizeSettings(response.settings);
+          }
+          tabEnabled = response.enabled;
+          stateReady = true;
+          applyToastTheme();
+          syncAutomationState();
+        } else {
+          registrationPending = true;
+          if (!stateReady) {
+            // Fallback to local storage when SW is temporarily unavailable or in standalone tests.
+            loadSettingsFromLocal(true);
+          }
+        }
+      }
+    );
+  }
+
   function syncAutomationState() {
+    if (!stateReady) return;
+    ensureObserverHealthy('sync');
+
     if (!isMeetingPath(location.pathname)) {
       cancelPendingWork();
       reportTabStatus(TAB_STATES.NOT_MEET, 'Not in an active meeting room', false);
       return;
     }
 
-    if (!settings.enabled) {
+    if (!tabEnabled) {
       cancelPendingWork();
       reportTabStatus(TAB_STATES.PAUSED, 'Automation is paused', false);
       return;
@@ -344,7 +477,6 @@
     if (!people || people.isExpanded) return false;
 
     if (reason === 'waiting' && !people.hasWaitingBadge) {
-      // Only open for 'waiting' if there is a waiting badge OR a live join announcement.
       if (!matcher.hasWaitingAnnouncement(document, { window })) {
         return false;
       }
@@ -363,6 +495,7 @@
     }
 
     if (reason === 'waiting') {
+      reportDiag(DIAG_EVENTS.WAITING_DETECTED, 'Waiting participant detected');
       safeSendMessage(MESSAGE_TYPES.REPORT_VIEW_ALL, {});
       showToast('Opening waiting list', 'info');
     }
@@ -370,9 +503,29 @@
     return true;
   }
 
+  function flushQueuedActionIfDue(forceNow) {
+    if (!queuedAction || contextInvalidated) return false;
+    const elapsed = Date.now() - queuedAction.queuedAt;
+    if (forceNow || isTabHidden() || elapsed >= queuedAction.targetDelayMs) {
+      actionTimer = clearTimer(actionTimer);
+      executeQueuedAction();
+      return true;
+    }
+    return false;
+  }
+
   function scheduleScanImmediate() {
-    if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) return;
-    if (queuedAction || microScanQueued) return;
+    if (contextInvalidated || !stateReady || !tabEnabled || !isMeetingPath(location.pathname)) {
+      return;
+    }
+    if (flushQueuedActionIfDue(false)) return;
+    if (queuedAction) return;
+    if (isScanning) {
+      rescanRequested = true;
+      return;
+    }
+    if (microScanQueued) return;
+
     microScanQueued = true;
     const run = () => {
       microScanQueued = false;
@@ -433,7 +586,7 @@
       showToast('Prompt still visible after click', 'warn');
     }
 
-    if (settings.enabled && isMeetingPath(location.pathname)) {
+    if (tabEnabled && isMeetingPath(location.pathname)) {
       scheduleScan();
     }
   }
@@ -444,7 +597,7 @@
     queuedAction = null;
     if (!action || contextInvalidated) return;
 
-    if (!settings.enabled || !isMeetingPath(location.pathname)) {
+    if (!stateReady || !tabEnabled || !isMeetingPath(location.pathname)) {
       cancelPendingWork();
       return;
     }
@@ -473,7 +626,8 @@
       return;
     }
 
-    lastClickedAt.set(action.button, Date.now());
+    const now = Date.now();
+    lastClickedAt.set(action.button, now);
     try {
       simulateButtonClick(action.button);
     } catch (err) {
@@ -499,6 +653,8 @@
       return;
     }
 
+    lastActionAt = now;
+    lastActionKind = action.kind;
     safeSendMessage(MESSAGE_TYPES.REPORT_ACTION, {
       actionId: action.id,
       kind: action.kind,
@@ -512,7 +668,7 @@
       id: action.id,
       kind: action.kind,
       button: action.button,
-      clickedAt: Date.now(),
+      clickedAt: now,
       timerId
     });
   }
@@ -528,95 +684,142 @@
   }
 
   function scanAndQueue() {
-    if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) {
+    if (contextInvalidated || !stateReady || !tabEnabled || !isMeetingPath(location.pathname)) {
       return;
     }
-    // Always settle any pending confirmations immediately (even if setTimeout was throttled).
-    checkPendingConfirmations(false);
-    if (queuedAction) return;
+    if (isScanning) {
+      rescanRequested = true;
+      return;
+    }
 
-    const hidden = isTabHidden();
-    const actions = matcher.findAdmitActions(document, {
-      window,
-      customLabels: settings.customLabels,
-      autoOpenViewAll: settings.autoOpenViewAll,
-      allowZeroOpacity: hidden
-    });
+    isScanning = true;
+    try {
+      lastDomObservationAt = Date.now();
+      // Always settle pending confirmations immediately (even if setTimeout was throttled).
+      checkPendingConfirmations(false);
 
-    const next = pickNextAction(actions);
-    if (next) {
-      clearUiWarningTimer();
-      queuedAction = {
-        id: createActionId(next.kind === 'admitAll' ? 'all' : next.kind === 'viewAll' ? 'va' : 'adm'),
-        kind: next.kind,
-        button: next.button,
-        count: next.count,
-        container: next.container
-      };
+      if (flushQueuedActionIfDue(false)) {
+        return;
+      }
+      if (queuedAction) return;
 
-      // Bypass Chrome background-tab timer throttling when the host is in another tab/window.
-      const delay = hidden
-        ? 0
-        : next.kind === 'viewAll'
-          ? Math.min(settings.delayMs, 300)
-          : settings.delayMs;
+      const hidden = isTabHidden();
+      const actions = matcher.findAdmitActions(document, {
+        window,
+        customLabels: settings.customLabels,
+        autoOpenViewAll: settings.autoOpenViewAll,
+        allowZeroOpacity: hidden,
+        includeFallback: true
+      });
 
-      if (delay === 0) {
-        executeQueuedAction();
+      const next = pickNextAction(actions);
+      if (next) {
+        clearUiWarningTimer();
+        reportDiag(DIAG_EVENTS.WAITING_DETECTED, 'Waiting participant detected');
+        // Bypass Chrome background-tab timer throttling when hidden so admissions do not stall.
+        const delay = hidden
+          ? 0
+          : next.kind === 'viewAll'
+            ? Math.min(settings.delayMs, 300)
+            : settings.delayMs;
+
+        queuedAction = {
+          id: createActionId(next.kind === 'admitAll' ? 'all' : next.kind === 'viewAll' ? 'va' : 'adm'),
+          kind: next.kind,
+          button: next.button,
+          count: next.count,
+          container: next.container,
+          queuedAt: Date.now(),
+          targetDelayMs: delay
+        };
+
+        if (delay === 0) {
+          executeQueuedAction();
+        } else {
+          actionTimer = setTimeout(executeQueuedAction, delay);
+        }
+        return;
+      }
+
+      const hasActiveAdmitButton = actions.some((a) => a.kind === 'admit' || a.kind === 'admitAll');
+      if (hasActiveAdmitButton) {
+        // Real Admit/Admit-all button exists and is cooling down; avoid unnecessary People toggles.
+        return;
+      }
+
+      // Auto-open the People panel if someone is waiting or Keep People panel open is enabled.
+      if (settings.autoOpenViewAll && tryOpenPeoplePanel('waiting', PEOPLE_PANEL_COOLDOWN_MS)) {
+        return;
+      }
+
+      if (settings.keepPeoplePanelOpen && tryOpenPeoplePanel('keep_open', KEEP_OPEN_COOLDOWN_MS)) {
+        return;
+      }
+
+      if (actions.length > 0) {
+        // Only a cooling-down View all button remains; wait quietly.
+        return;
+      }
+
+      if (matcher.hasWaitingAnnouncement(document, { window })) {
+        reportDiag(DIAG_EVENTS.WAITING_DETECTED, 'Waiting participant detected');
+        if (uiWarningTimer === null && lastReportedState !== TAB_STATES.UI_WARNING) {
+          uiWarningTimer = setTimeout(() => {
+            uiWarningTimer = null;
+            if (!stateReady || !tabEnabled || !isMeetingPath(location.pathname) || queuedAction) return;
+            const retry = matcher.findAdmitActions(document, {
+              window,
+              customLabels: settings.customLabels,
+              autoOpenViewAll: settings.autoOpenViewAll,
+              allowZeroOpacity: isTabHidden()
+            });
+            if (retry.length === 0 && matcher.hasWaitingAnnouncement(document, { window })) {
+              reportTabStatus(
+                TAB_STATES.UI_WARNING,
+                'Join prompt detected, but the admission button could not be identified.',
+                true
+              );
+            }
+          }, UI_WARNING_DELAY_MS);
+        }
       } else {
-        actionTimer = setTimeout(executeQueuedAction, delay);
+        clearUiWarningTimer();
+        if (lastReportedState === TAB_STATES.UI_WARNING || lastReportedState === null) {
+          reportTabStatus(TAB_STATES.WAITING, 'Waiting for participants', false);
+        } else {
+          reportTabStatus(lastReportedState, lastReportedNote, false, true);
+        }
       }
-      return;
-    }
-
-    if (actions.length > 0) {
-      // A matching button exists but is currently cooling down; wait quietly.
-      return;
-    }
-
-    // No Admit / Admit all / View all button visible yet.
-    // Auto-open the People panel if someone is waiting or the user enabled Keep People panel open.
-    if (settings.autoOpenViewAll && tryOpenPeoplePanel('waiting', PEOPLE_PANEL_COOLDOWN_MS)) {
-      return;
-    }
-
-    if (settings.keepPeoplePanelOpen && tryOpenPeoplePanel('keep_open', KEEP_OPEN_COOLDOWN_MS)) {
-      return;
-    }
-
-    if (matcher.hasWaitingAnnouncement(document, { window })) {
-      if (uiWarningTimer === null && lastReportedState !== TAB_STATES.UI_WARNING) {
-        uiWarningTimer = setTimeout(() => {
-          uiWarningTimer = null;
-          if (!settings.enabled || !isMeetingPath(location.pathname) || queuedAction) return;
-          const retry = matcher.findAdmitActions(document, {
-            window,
-            customLabels: settings.customLabels,
-            autoOpenViewAll: settings.autoOpenViewAll,
-            allowZeroOpacity: isTabHidden()
-          });
-          if (retry.length === 0 && matcher.hasWaitingAnnouncement(document, { window })) {
-            reportTabStatus(
-              TAB_STATES.UI_WARNING,
-              'Join prompt detected, but the admission button could not be identified.',
-              true
-            );
+    } finally {
+      isScanning = false;
+      if (rescanRequested && !contextInvalidated && stateReady && tabEnabled) {
+        rescanRequested = false;
+        if (chainedMicroscans < MAX_CHAINED_MICROSCANS) {
+          chainedMicroscans += 1;
+          scheduleScanImmediate();
+        } else {
+          chainedMicroscans = 0;
+          if (scanTimer === null) {
+            scanTimer = setTimeout(() => {
+              scanTimer = null;
+              scanAndQueue();
+            }, 0);
           }
-        }, UI_WARNING_DELAY_MS);
-      }
-    } else {
-      clearUiWarningTimer();
-      if (lastReportedState === TAB_STATES.UI_WARNING || lastReportedState === null) {
-        reportTabStatus(TAB_STATES.WAITING, 'Waiting for participants', false);
+        }
+      } else {
+        chainedMicroscans = 0;
       }
     }
   }
 
   function scheduleScan() {
-    if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) return;
+    if (contextInvalidated || !stateReady || !tabEnabled || !isMeetingPath(location.pathname)) {
+      return;
+    }
+    if (flushQueuedActionIfDue(false)) return;
     if (queuedAction) return;
 
-    if (isTabHidden()) {
+    if (isBackgroundContext()) {
       scheduleScanImmediate();
       return;
     }
@@ -635,6 +838,8 @@
       lastReportedState = null;
       lastReportedNote = '';
       lastPeopleClickAt = 0;
+      ensureObserverHealthy('route_change');
+      registerWithBackground('route_change');
       syncAutomationState();
     }
   }
@@ -647,84 +852,257 @@
     );
   }
 
-  function startWatching() {
-    if (!document.body || observer) return;
+  function isIgnoredNoiseMutation(mutation) {
+    if (isOwnUiMutation(mutation)) return true;
+    const target = mutation.target;
+    if (!target) return true;
 
-    observer = new MutationObserver((mutations) => {
-      if (!settings.enabled || contextInvalidated) return;
-      for (let i = 0; i < mutations.length; i += 1) {
-        const m = mutations[i];
-        if (isOwnUiMutation(m)) continue;
+    if (mutation.type === 'attributes') {
+      const attr = mutation.attributeName || '';
+      const tag = (target.tagName || '').toUpperCase();
+      if ((attr === 'class' || attr === 'style') && MEDIA_NOISE_TAGS.has(tag)) {
+        return true;
+      }
+    }
+
+    // Ignore pure chat log noise without blocking dialogs/live announcements.
+    let cur = target.nodeType === 1 ? target : target.parentElement;
+    let depth = 0;
+    while (cur && depth < 6) {
+      if (typeof cur.getAttribute === 'function') {
+        const role = (cur.getAttribute('role') || '').toLowerCase();
+        if (role === 'log') return true;
         if (
-          (m.addedNodes && m.addedNodes.length > 0) ||
-          m.type === 'attributes' ||
-          m.type === 'characterData'
+          typeof cur.hasAttribute === 'function' &&
+          (cur.hasAttribute('data-message-text') || cur.hasAttribute('data-sender-id'))
         ) {
-          scheduleScan();
-          break;
+          return true;
         }
       }
-    });
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
 
+  function onMutations(mutations) {
+    if (!stateReady || !tabEnabled || contextInvalidated) return;
+    for (let i = 0; i < mutations.length; i += 1) {
+      const m = mutations[i];
+      if (isIgnoredNoiseMutation(m)) continue;
+      if (
+        (m.addedNodes && m.addedNodes.length > 0) ||
+        m.type === 'attributes' ||
+        m.type === 'characterData'
+      ) {
+        scheduleScan();
+        break;
+      }
+    }
+  }
+
+  function attachObserver(reason) {
+    if (!document.body || contextInvalidated) return false;
+    if (observer && observedRoot === document.body && observedRoot.isConnected !== false) {
+      return true;
+    }
+    if (observer) {
+      try {
+        observer.disconnect();
+      } catch {
+        // Ignore disconnect errors on detached nodes.
+      }
+      observer = null;
+      observedRoot = null;
+    }
+
+    observer = new MutationObserver(onMutations);
     observer.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['aria-label', 'aria-expanded', 'data-badge', 'data-tooltip']
+      characterData: true,
+      attributeFilter: OBSERVED_ATTRIBUTES
     });
+    observedRoot = document.body;
 
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('popstate', checkRouteChange);
+    if (reason === 'reattach') {
+      reportDiag(DIAG_EVENTS.OBSERVER_REATTACHED, 'DOM observer reinitialized');
+    } else if (stateReady) {
+      reportDiag(DIAG_EVENTS.OBSERVER_INITIALIZED, 'DOM observer initialized');
     }
-    if (typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', () => {
-        if (settings.enabled && isMeetingPath(location.pathname)) {
-          scheduleScanImmediate();
-        }
-      });
-    }
-
-    pollInterval = setInterval(() => {
-      if (contextInvalidated) {
-        shutdown();
-        return;
-      }
-      checkRouteChange();
-      if (settings.enabled && isMeetingPath(location.pathname)) {
-        scheduleScan();
-      }
-    }, FALLBACK_POLL_MS);
+    return true;
   }
 
-  if (chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (!sender || sender.id !== chrome.runtime.id) return false;
-      if (message && message.type === MESSAGE_TYPES.SCAN_NOW) {
-        if (settings.enabled && isMeetingPath(location.pathname)) {
-          scanAndQueue();
-        }
-        sendResponse({ ok: true });
+  function ensureObserverHealthy(reason) {
+    if (contextInvalidated) return false;
+    if (!document.body) {
+      if (!domReadyListener && typeof document.addEventListener === 'function') {
+        domReadyListener = () => {
+          domReadyListener = null;
+          if (attachObserver('dom_ready') && stateReady && tabEnabled) {
+            scheduleScanImmediate();
+          }
+        };
+        document.addEventListener('DOMContentLoaded', domReadyListener, { once: true });
       }
       return false;
-    });
+    }
+    if (!isObserverActive()) {
+      return attachObserver(reason === 'init' ? 'init' : 'reattach');
+    }
+    return true;
   }
 
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  function onVisibilityChange() {
+    if (contextInvalidated) return;
+    isFrozen = false;
+    ensureObserverHealthy('visibility');
+    const vis = getVisibilityState();
+    reportDiag(
+      vis === TAB_VISIBILITY_STATES.HIDDEN ? DIAG_EVENTS.TAB_HIDDEN : DIAG_EVENTS.TAB_VISIBLE,
+      vis === TAB_VISIBILITY_STATES.HIDDEN ? 'Meet tab moved to background' : 'Meet tab visible again'
+    );
+    if (registrationPending) {
+      registerWithBackground('visibility');
+    }
+    if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+      flushQueuedActionIfDue(isTabHidden());
+      scheduleScanImmediate();
+    }
+  }
+
+  function onFreeze() {
+    if (contextInvalidated) return;
+    isFrozen = true;
+    scanTimer = clearTimer(scanTimer);
+    uiWarningTimer = clearTimer(uiWarningTimer);
+    reportDiag(DIAG_EVENTS.TAB_FROZEN, 'Meet tab frozen by browser');
+  }
+
+  function onResume() {
+    if (contextInvalidated) return;
+    isFrozen = false;
+    ensureObserverHealthy('resume');
+    registerWithBackground('resume');
+    if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+      flushQueuedActionIfDue(false);
+      scheduleScanImmediate();
+    }
+  }
+
+  function onPageShow() {
+    if (contextInvalidated) return;
+    isFrozen = false;
+    ensureObserverHealthy('pageshow');
+    registerWithBackground('pageshow');
+    if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+      scheduleScanImmediate();
+    }
+  }
+
+  function onWindowFocus() {
+    if (contextInvalidated) return;
+    lastWindowFocused = true;
+    if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+      scheduleScanImmediate();
+    }
+  }
+
+  function onWindowBlur() {
+    if (contextInvalidated) return;
+    lastWindowFocused = false;
+    if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+      flushQueuedActionIfDue(false);
+    }
+  }
+
+  function onRuntimeMessage(message, sender, sendResponse) {
+    if (!sender || sender.id !== chrome.runtime.id || contextInvalidated) return false;
+    if (!message || typeof message !== 'object') return false;
+
+    if (message.type === MESSAGE_TYPES.PING_CONTENT) {
+      ensureObserverHealthy('ping');
+      if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+        flushQueuedActionIfDue(false);
+      }
+      sendResponse({
+        ok: true,
+        tabId,
+        isMeetPage: isMeetingPath(location.pathname),
+        tabEnabled,
+        observerActive: isObserverActive(),
+        visibilityState: getVisibilityState(),
+        windowFocused: isDocumentFocused(),
+        lastDomObservationAt,
+        lastActionAt,
+        lastActionKind
+      });
+      return false;
+    }
+
+    if (message.type === MESSAGE_TYPES.SYNC_TAB_STATE) {
+      const p = message.payload && typeof message.payload === 'object' ? message.payload : {};
+      hasBackgroundSync = true;
+      registrationPending = false;
+      if (Number.isInteger(p.tabId)) tabId = p.tabId;
+      if (typeof p.windowFocused === 'boolean') lastWindowFocused = p.windowFocused;
+      if (p.settings && typeof p.settings === 'object') {
+        settings = sanitizeSettings(p.settings);
+        applyToastTheme();
+      }
+      const wasEnabled = tabEnabled;
+      if (typeof p.enabled === 'boolean') {
+        tabEnabled = p.enabled;
+      }
+      stateReady = true;
+      checkRouteChange();
+      if (!tabEnabled) {
+        cancelPendingWork();
+        reportTabStatus(TAB_STATES.PAUSED, 'Automation is paused', false);
+      } else if (!wasEnabled && tabEnabled) {
+        syncAutomationState();
+      } else {
+        scheduleScanImmediate();
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === MESSAGE_TYPES.SCAN_NOW) {
+      ensureObserverHealthy('scan_now');
+      if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+        flushQueuedActionIfDue(false);
+        scanAndQueue();
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    return false;
+  }
+
+  function onStorageChanged(changes, areaName) {
     if (areaName !== 'local' || contextInvalidated) return;
     const touched = SETTINGS_KEYS.some((key) => key in changes);
     if (!touched) return;
 
     try {
       chrome.storage.local.get(SETTINGS_KEYS, (stored) => {
-        if (chrome.runtime && chrome.runtime.lastError) return;
-        const wasEnabled = settings.enabled;
+        if (chrome.runtime && chrome.runtime.lastError || contextInvalidated) return;
+        const wasEnabled = tabEnabled;
         settings = sanitizeSettings(stored);
+        // Only let global storage.enabled toggle this tab when no per-tab SW coordinator is bound.
+        if (!hasBackgroundSync) {
+          tabEnabled = settings.enabled;
+        }
+        stateReady = true;
         applyToastTheme();
 
-        if (!settings.enabled) {
+        if (!tabEnabled) {
           cancelPendingWork();
           reportTabStatus(TAB_STATES.PAUSED, 'Automation is paused', false);
-        } else if (!wasEnabled && settings.enabled) {
+        } else if (!wasEnabled && tabEnabled) {
           syncAutomationState();
         } else {
           scheduleScan();
@@ -733,8 +1111,116 @@
     } catch (err) {
       handleRuntimeError(err);
     }
-  });
+  }
+
+  function attachListeners() {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', checkRouteChange);
+      window.addEventListener('pageshow', onPageShow);
+      window.addEventListener('focus', onWindowFocus);
+      window.addEventListener('blur', onWindowBlur);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      document.addEventListener('freeze', onFreeze);
+      document.addEventListener('resume', onResume);
+    }
+    if (chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener(onRuntimeMessage);
+    }
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener(onStorageChanged);
+    }
+  }
+
+  function detachListeners() {
+    if (domReadyListener && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('DOMContentLoaded', domReadyListener);
+      domReadyListener = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('popstate', checkRouteChange);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('blur', onWindowBlur);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('freeze', onFreeze);
+      document.removeEventListener('resume', onResume);
+    }
+    if (
+      chrome.runtime &&
+      chrome.runtime.onMessage &&
+      typeof chrome.runtime.onMessage.removeListener === 'function'
+    ) {
+      chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+    }
+    if (
+      chrome.storage &&
+      chrome.storage.onChanged &&
+      typeof chrome.storage.onChanged.removeListener === 'function'
+    ) {
+      chrome.storage.onChanged.removeListener(onStorageChanged);
+    }
+  }
+
+  function shutdown() {
+    alive = false;
+    cancelPendingWork();
+    if (observer) {
+      try {
+        observer.disconnect();
+      } catch {
+        // Ignore disconnect errors during teardown.
+      }
+      observer = null;
+      observedRoot = null;
+    }
+    if (pollInterval !== null) {
+      clearInterval(pollInterval);
+      pollInterval = null;
+    }
+    if (toastHideTimer !== null) {
+      clearTimeout(toastHideTimer);
+      toastHideTimer = null;
+    }
+    detachListeners();
+  }
+
+  function startWatching() {
+    attachListeners();
+    ensureObserverHealthy('init');
+
+    pollInterval = setInterval(() => {
+      if (contextInvalidated) {
+        shutdown();
+        return;
+      }
+      checkRouteChange();
+      ensureObserverHealthy('poll');
+      if (registrationPending) {
+        registerWithBackground('retry');
+      }
+      if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+        flushQueuedActionIfDue(false);
+        scheduleScan();
+      }
+    }, FALLBACK_POLL_MS);
+  }
+
+  globalThis.__meetAutoAdmitController = {
+    isAlive: () => alive && !contextInvalidated,
+    refresh: () => {
+      ensureObserverHealthy('reinject_guard');
+      registerWithBackground('reinject_guard');
+      if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+        scheduleScanImmediate();
+      }
+    },
+    shutdown
+  };
 
   startWatching();
-  loadSettings();
+  registerWithBackground('boot');
 })();

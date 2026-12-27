@@ -12,29 +12,45 @@ const { makeElement, makeDocument, createChromeMock, flushMicrotasks } = require
 
 const CONTENT_CODE = fs.readFileSync(path.join(__dirname, '..', 'content.js'), 'utf8');
 
-function createContentEnv({ pathname = '/abc-defg-hij', initialLocal = {}, doc = makeDocument() } = {}) {
-  const mock = createChromeMock({ initialLocal });
-  const observers = [];
-  const messages = [];
+function createContentEnv({
+  pathname = '/abc-defg-hij',
+  initialLocal = {},
+  doc = makeDocument(),
+  existingMock = null,
+  existingSandbox = null
+} = {}) {
+  const mock = existingMock || createChromeMock({ initialLocal });
+  const observers = existingSandbox ? existingSandbox._observers : [];
+  const messages = existingSandbox ? existingSandbox._messages : [];
+  const windowListeners = existingSandbox ? existingSandbox._windowListeners : new Map();
 
-  const origSend = mock.chrome.runtime.sendMessage.bind(mock.chrome.runtime);
-  mock.chrome.runtime.sendMessage = (msg, cb) => {
-    messages.push(msg);
-    origSend(msg, cb);
-  };
+  if (!existingSandbox) {
+    const origSend = mock.chrome.runtime.sendMessage.bind(mock.chrome.runtime);
+    mock.chrome.runtime.sendMessage = (msg, cb) => {
+      messages.push(msg);
+      origSend(msg, cb);
+    };
+  }
 
   class FakeMutationObserver {
     constructor(cb) {
       this.cb = cb;
       this.disconnected = false;
+      this.observeTarget = null;
+      this.observeOptions = null;
       observers.push(this);
     }
-    observe() {}
+    observe(target, options) {
+      this.observeTarget = target;
+      this.observeOptions = options;
+    }
     disconnect() {
       this.disconnected = true;
     }
-    trigger(addedNodes) {
-      if (!this.disconnected) this.cb([{ target: doc.body, addedNodes }]);
+    trigger(addedNodes, extra = {}) {
+      if (!this.disconnected) {
+        this.cb([{ target: extra.target || doc.body, type: extra.type || 'childList', addedNodes, attributeName: extra.attributeName }]);
+      }
     }
   }
 
@@ -78,11 +94,21 @@ function createContentEnv({ pathname = '/abc-defg-hij', initialLocal = {}, doc =
   const location = { pathname };
   const fakeWindow = {
     getComputedStyle: (el) => doc.defaultView.getComputedStyle(el),
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (windowListeners.has(type)) windowListeners.get(type).delete(fn);
+    },
+    dispatchEvent(type, ev = {}) {
+      if (!windowListeners.has(type)) return;
+      for (const fn of [...windowListeners.get(type)]) fn(ev);
+    },
     matchMedia: () => ({ matches: false })
   };
 
-  const sandbox = {
+  const sandbox = existingSandbox || {
     globalThis: null,
     console,
     Date: { now: () => nowMs },
@@ -112,26 +138,21 @@ function createContentEnv({ pathname = '/abc-defg-hij', initialLocal = {}, doc =
     location,
     chrome: mock.chrome,
     MeetAutoAdmitShared: shared,
-    MeetAutoAdmitMatcher: matcher
+    MeetAutoAdmitMatcher: matcher,
+    _observers: observers,
+    _messages: messages,
+    _windowListeners: windowListeners
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(CONTENT_CODE, sandbox, { filename: 'content.js' });
 
-  return { mock, doc, observers, messages, location, advanceTimers, timers };
+  return { mock, doc, observers, messages, location, fakeWindow, windowListeners, sandbox, advanceTimers, timers };
 }
 
 test('serializes multiple Admit buttons (one action at a time) and confirms detached prompt', async () => {
   const doc = makeDocument();
-  const a1 = makeElement({
-    tag: 'BUTTON',
-    text: 'Admit',
-    onClick: () => a1.remove()
-  });
-  const a2 = makeElement({
-    tag: 'BUTTON',
-    text: 'Admit',
-    onClick: () => a2.remove()
-  });
+  const a1 = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => a1.remove() });
+  const a2 = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => a2.remove() });
   const dialog = makeElement({
     tag: 'DIV',
     attrs: { role: 'dialog' },
@@ -145,24 +166,21 @@ test('serializes multiple Admit buttons (one action at a time) and confirms deta
   });
   await flushMicrotasks();
 
-  // Scan throttle (150ms) + first action delay (400ms) -> only ONE button clicked!
   env.advanceTimers(600);
   assert.equal(a1.clickCount, 1);
   assert.equal(a2.clickCount, 0);
 
-  // Confirm check fires at +1200ms, sees a1 removed -> confirms, then queues a2
   env.advanceTimers(1300);
   const confirms = env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.CONFIRM_ACTION);
   assert.equal(confirms.length, 1);
 
-  // Second action executes after throttle + delay
   env.advanceTimers(700);
   assert.equal(a2.clickCount, 1);
 });
 
 test('reports ACTION_STILL_VISIBLE when prompt does not clear after click', async () => {
   const doc = makeDocument();
-  const sticky = makeElement({ tag: 'BUTTON', text: 'Admit' }); // stays mounted
+  const sticky = makeElement({ tag: 'BUTTON', text: 'Admit' });
   const dialog = makeElement({
     tag: 'DIV',
     attrs: { role: 'dialog' },
@@ -206,15 +224,33 @@ test('disabling automation cancels queued click immediately', async () => {
   });
   await flushMicrotasks();
 
-  // Queue click (runs after 150 + 1000ms)
   env.advanceTimers(300);
   assert.equal(admit.clickCount, 0);
 
-  // Disable before delay finishes
   env.mock.chrome.storage.local.set({ enabled: false });
   await flushMicrotasks();
 
   env.advanceTimers(3000);
+  assert.equal(admit.clickCount, 0);
+});
+
+test('starts disabled before storage resolves so OFF tabs never click on load', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  doc.body.appendChild(dialog);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: false, delayMs: 0, showToast: false },
+    doc
+  });
+  env.observers[0].trigger([dialog]);
+  await flushMicrotasks();
+  env.advanceTimers(2000);
   assert.equal(admit.clickCount, 0);
 });
 
@@ -246,7 +282,7 @@ test('detects dynamic DOM insertion via MutationObserver and warns on unrecogniz
   assert.equal(warnings.length, 1);
 });
 
-test('shuts down gracefully on "Extension context invalidated" error', async () => {
+test('shuts down gracefully and detaches listeners on "Extension context invalidated"', async () => {
   const doc = makeDocument();
   const env = createContentEnv({
     initialLocal: { enabled: true, delayMs: 0, showToast: false },
@@ -254,6 +290,7 @@ test('shuts down gracefully on "Extension context invalidated" error', async () 
   });
   await flushMicrotasks();
 
+  assert.ok(env.doc._listenerCount('visibilitychange') > 0);
   env.mock.chrome.runtime.sendMessage = () => {
     throw new Error('Extension context invalidated.');
   };
@@ -269,12 +306,163 @@ test('shuts down gracefully on "Extension context invalidated" error', async () 
 
   env.advanceTimers(200);
   assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.doc._listenerCount('visibilitychange'), 0);
+});
+
+test('MutationObserver watches characterData and visibility attributes and reacts to pre-mounted dialog reveal', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog', hidden: 'true' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  doc.body.appendChild(dialog);
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 400, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  const opts = env.observers[0].observeOptions;
+  assert.equal(opts.characterData, true);
+  assert.ok(opts.attributeFilter.includes('hidden'));
+  assert.ok(opts.attributeFilter.includes('aria-hidden'));
+  assert.ok(opts.attributeFilter.includes('class'));
+  assert.ok(opts.attributeFilter.includes('style'));
+  assert.equal(admit.clickCount, 0);
+
+  // Reveal pre-mounted dialog by removing hidden attribute
+  dialog.removeAttribute('hidden');
+  env.observers[0].trigger([], { type: 'attributes', target: dialog, attributeName: 'hidden' });
+  await flushMicrotasks();
+  assert.equal(admit.clickCount, 1);
+});
+
+test('eliminates queuedAction deadlock when transitioning from foreground to background tab', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  doc.body.appendChild(dialog);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 2000, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Trigger scan in foreground -> queues action with 2000ms timer
+  env.observers[0].trigger([dialog]);
+  env.advanceTimers(200);
+  assert.equal(admit.clickCount, 0);
+
+  // User switches tab before 2000ms timer fires -> visibilitychange flushes immediately!
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+  doc._dispatch('visibilitychange');
+  await flushMicrotasks();
+  assert.equal(admit.clickCount, 1);
+});
+
+test('falls back to individual Admit button when Admit all is cooling down', async () => {
+  const doc = makeDocument();
+  const admitAll = makeElement({ tag: 'BUTTON', text: 'Admit all' }); // stays mounted
+  const a1 = makeElement({ tag: 'BUTTON', text: 'Admit', attrs: { 'aria-label': 'Admit One' } });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Waiting to join' }), admitAll, a1]
+  });
+  doc.body.appendChild(dialog);
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  assert.equal(admitAll.clickCount, 1);
+  // Trigger next mutation while Admit all is cooling down -> falls back to individual Admit
+  env.observers[0].trigger([a1]);
+  await flushMicrotasks();
+  assert.equal(a1.clickCount, 1);
+});
+
+test('idempotent injection guard prevents duplicate MutationObservers', async () => {
+  const doc = makeDocument();
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+  assert.equal(env.observers.length, 1);
+
+  // Simulate re-injection while controller is still alive
+  createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc,
+    existingMock: env.mock,
+    existingSandbox: env.sandbox
+  });
+  await flushMicrotasks();
+  assert.equal(env.observers.length, 1);
+});
+
+test('handles freeze -> resume, SYNC_TAB_STATE pause, and PING_CONTENT live diagnostics snapshot', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 1000, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Freeze -> resume re-registers tab
+  doc._dispatch('freeze');
+  doc._dispatch('resume');
+  await flushMicrotasks();
+  const registers = env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.REGISTER_TAB);
+  assert.ok(registers.length >= 2);
+
+  // Queue an action, then pause via SYNC_TAB_STATE -> cancels immediately
+  doc.body.appendChild(dialog);
+  env.observers[0].trigger([dialog]);
+  env.advanceTimers(200);
+  const syncResp = await env.mock._send({
+    type: shared.MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: { tabId: 101, enabled: false }
+  });
+  assert.equal(syncResp.ok, true);
+  env.advanceTimers(2500);
+  assert.equal(admit.clickCount, 0);
+
+  // PING_CONTENT reports accurate live diagnostics
+  const ping = await env.mock._send({ type: shared.MESSAGE_TYPES.PING_CONTENT, payload: {} });
+  assert.equal(ping.ok, true);
+  assert.equal(ping.tabId, 101);
+  assert.equal(ping.tabEnabled, false);
+  assert.equal(ping.observerActive, true);
 });
 
 test('auto-opens collapsed People panel and clicks Admit immediately in background tab (document.hidden)', async () => {
   const doc = makeDocument();
   doc.hidden = true;
-  doc.addEventListener = () => {};
+  doc.visibilityState = 'hidden';
 
   let peopleClicked = 0;
   let admitBtn = null;
@@ -287,7 +475,7 @@ test('auto-opens collapsed People panel and clicks Admit immediately in backgrou
       admitBtn = makeElement({
         tag: 'BUTTON',
         text: 'Admit',
-        style: { opacity: '0' }, // frozen fade-in in hidden tab
+        style: { opacity: '0' },
         onClick: () => admitBtn.remove()
       });
       const panel = makeElement({
@@ -306,7 +494,6 @@ test('auto-opens collapsed People panel and clicks Admit immediately in backgrou
   });
   await flushMicrotasks();
 
-  // Trigger observer while tab is hidden -> uses queueMicrotask & 0ms delay (no setTimeout wait!)
   env.observers[0].trigger([peopleBtn]);
   await flushMicrotasks();
 
@@ -317,7 +504,6 @@ test('auto-opens collapsed People panel and clicks Admit immediately in backgrou
 
 test('keepPeoplePanelOpen opens a collapsed People button even with no waiting badge', async () => {
   const doc = makeDocument();
-  doc.addEventListener = () => {};
   const peopleBtn = makeElement({
     tag: 'BUTTON',
     attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
@@ -340,7 +526,6 @@ test('keepPeoplePanelOpen opens a collapsed People button even with no waiting b
   env.advanceTimers(300);
   assert.equal(peopleBtn.clickCount, 1);
 
-  // Subsequent polls must NOT click it again now that aria-expanded="true"
   env.advanceTimers(15000);
   assert.equal(peopleBtn.clickCount, 1);
 });
@@ -348,7 +533,7 @@ test('keepPeoplePanelOpen opens a collapsed People button even with no waiting b
 test('does not deadlock when confirmTimer is throttled and dispatches Wiz pointer/mouse sequence', async () => {
   const doc = makeDocument();
   doc.hidden = true;
-  doc.addEventListener = () => {};
+  doc.visibilityState = 'hidden';
 
   const events = [];
   function attachEventLog(el, label) {
@@ -370,24 +555,20 @@ test('does not deadlock when confirmTimer is throttled and dispatches Wiz pointe
   });
   doc.body.appendChild(dialog);
 
-  // Inject fake PointerEvent/MouseEvent constructors into content.js sandbox via test helper
   const env = createContentEnv({
     initialLocal: { enabled: true, delayMs: 400, showToast: false },
     doc
   });
   await flushMicrotasks();
 
-  // Trigger observer -> clicks a1 immediately without waiting for confirmTimer!
   env.observers[0].trigger([dialog]);
   await flushMicrotasks();
   assert.equal(a1.clickCount, 1);
 
-  // Now Student 2 arrives BEFORE confirmTimer (1200ms) has fired (simulating minimized throttling!)
   dialog.appendChild(a2);
   env.observers[0].trigger([a2]);
   await flushMicrotasks();
 
-  // Both a2 clicked AND a1 confirmed via non-blocking checkPendingConfirmations!
   assert.equal(a2.clickCount, 1);
   assert.deepEqual(events.slice(0, 5), [
     'a1:pointerdown',

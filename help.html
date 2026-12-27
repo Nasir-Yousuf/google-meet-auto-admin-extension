@@ -16,17 +16,18 @@
         </div>
         <div>
           <h1>Meet Auto Admit</h1>
-          <p class="subtitle">Local help, settings reference, and troubleshooting</p>
+          <p class="subtitle">Local help, background execution notes, and troubleshooting</p>
         </div>
       </header>
 
       <section class="card">
         <h2>How it works</h2>
         <p>
-          Meet Auto Admit monitors your open Google Meet tab while you host a class. When someone
-          requests to join, it prioritizes <strong>Admit all</strong> when available, opens
-          collapsed <strong>View all</strong> prompts when enabled, and otherwise admits waiting
-          participants one at a time.
+          Meet Auto Admit runs an independent, event-driven content script inside every Google Meet
+          room tab you open. It watches the admission UI with a targeted <code>MutationObserver</code>
+          (including text and visibility attribute updates) and prioritizes <strong>Admit all</strong>,
+          opens collapsed <strong>View all</strong> prompts when enabled, and falls back to
+          individual <strong>Admit</strong> buttons.
         </p>
         <p class="callout">
           <strong>Action performed vs. Confirmed:</strong> Google Meet does not send a server-side
@@ -37,15 +38,19 @@
       </section>
 
       <section class="card">
-        <h2>Settings reference</h2>
+        <h2>Multi-tab controls &amp; diagnostics</h2>
         <dl class="ref-list">
           <div>
-            <dt>Auto-Admit toggle</dt>
-            <dd>Immediately enables or pauses all DOM scanning and cancels any queued clicks.</dd>
+            <dt>Per-tab Auto-Admit toggle</dt>
+            <dd>When the popup is opened on a Google Meet tab, the main toggle controls <strong>only that tab</strong>. Use the <em>Active Meet tabs</em> list to toggle background meetings without switching to them.</dd>
+          </div>
+          <div>
+            <dt>Default for new meetings</dt>
+            <dd>In Settings, controls whether newly opened Meet tabs start ON or OFF without overwriting existing tabs that you explicitly toggled.</dd>
           </div>
           <div>
             <dt>Admission delay</dt>
-            <dd>Controls how long the extension waits after detecting a button before clicking it.</dd>
+            <dd>Waits before clicking when the Meet tab is visible. When Chrome hides the tab (background tab or occluded window), clicks fire immediately (<code>0 ms</code>) to prevent Chrome timer throttling stalls.</dd>
           </div>
           <div>
             <dt>Auto-open waiting list</dt>
@@ -53,19 +58,11 @@
           </div>
           <div>
             <dt>Keep People panel open</dt>
-            <dd>Automatically keeps Google Meet’s <em>People</em> drawer open while you host — recommended when you work in another window or share your screen so waiting students appear instantly.</dd>
+            <dd>Keeps Google Meet’s <em>People</em> drawer open while hosting — strongly recommended when working in VS Code, another app, or minimizing Chrome.</dd>
           </div>
           <div>
-            <dt>Toast notifications</dt>
-            <dd>Shows a subtle, privacy-safe corner toast inside Meet when an admission action fires.</dd>
-          </div>
-          <div>
-            <dt>Appearance</dt>
-            <dd>Follows your system theme (Auto), or pins Light or Dark mode for the popup and toast.</dd>
-          </div>
-          <div>
-            <dt>Custom language labels</dt>
-            <dd>Add comma-separated button text matching your Google Meet display language (e.g., Bangla, Hindi, Spanish, French).</dd>
+            <dt>Background diagnostics</dt>
+            <dd>Shows live connection status, observer status, last DOM observation time, last admission action, background tab state, last error, and a timestamped local diagnostic log (never contains participant names, emails, or meeting URLs).</dd>
           </div>
         </dl>
       </section>
@@ -73,27 +70,28 @@
       <section class="card">
         <h2>Permissions &amp; privacy</h2>
         <ul>
-          <li><strong><code>storage</code></strong> — saves your settings, counters, and privacy-safe activity locally.</li>
-          <li><strong><code>activeTab</code></strong> — displays whether the tab you opened the popup on is a Google Meet room.</li>
-          <li><strong><code>alarms</code></strong> — sends a lightweight wake-up ping to active Meet tabs if Chrome throttles background timers.</li>
-          <li><strong>Host scope</strong> — content script runs strictly on <code>https://meet.google.com/*</code>.</li>
-          <li><strong>No participant names stored</strong> — activity logs record only counts, statuses, and timestamps. Zero analytics, tracking, or external requests.</li>
+          <li><strong><code>storage</code></strong> — saves settings, counters, per-tab state, and privacy-safe diagnostic/activity logs locally.</li>
+          <li><strong><code>activeTab</code></strong> — identifies whether the tab you opened the popup on is a Google Meet room.</li>
+          <li><strong><code>alarms</code></strong> — runs a low-frequency 1-minute reconciliation check for stale or disconnected Meet tabs (no service worker keep-alive loop).</li>
+          <li><strong><code>scripting</code> + <code>https://meet.google.com/*</code></strong> — strictly scoped to Google Meet so already-open or restored Meet tabs recover cleanly without requiring broad <code>tabs</code> or <code>webNavigation</code> history permissions.</li>
+          <li><strong>Privacy first</strong> — no participant names, emails, or meeting URLs are logged or stored. Zero analytics, tracking, or external requests.</li>
         </ul>
       </section>
 
       <section class="card">
-        <h2>Troubleshooting &amp; tips</h2>
+        <h2>Platform limitations &amp; troubleshooting</h2>
         <ul>
-          <li><strong>Working in another window, minimizing Chrome, or sharing your screen:</strong> Turn on <em>Keep People panel open</em>, pin the Google Meet tab, and add <code>meet.google.com</code> to Chrome’s <em>Always keep these sites active</em> list (<code>chrome://settings/performance</code>). Chrome also throttles <strong>minimized</strong> windows via Native Window Occlusion — keep the Meet window un-minimized behind another window, or launch Chrome with <code>--disable-backgrounding-occluded-windows</code> on its shortcut Target. The extension must be installed in the same Chrome profile hosting the call.</li>
-          <li><strong>Keep the host tab open:</strong> Chrome can pause discarded tabs. Keep your Meet tab open while teaching.</li>
-          <li><strong>“Check UI” warning:</strong> A join prompt was detected without a recognized button. If your Meet UI is non-English, add custom labels in Settings. Google Meet updates can also change button labels.</li>
-          <li><strong>After updating the extension:</strong> Click refresh on <em>Meet Auto Admit</em> at <code>chrome://extensions</code> and reload your open Meet tab.</li>
+          <li><strong>Background tab / VS Code / other apps:</strong> Unfrozen background Meet tabs continue running <code>MutationObserver</code> callbacks. Turn on <em>Keep People panel open</em> so Google Meet mounts admission buttons directly inside the drawer even when unfocused.</li>
+          <li><strong>Minimized Chrome windows:</strong> On Windows, Chrome’s <em>Native Window Occlusion</em> pauses rendering/<code>requestAnimationFrame</code> in minimized windows. Meet itself may delay rendering floating popups until un-occluded. Keep the Meet window open behind another window, or append <code>--disable-backgrounding-occluded-windows</code> to your Chrome shortcut Target.</li>
+          <li><strong>Frozen or discarded tabs (Memory Saver):</strong> Chrome stops all JavaScript in frozen/discarded tabs. Add <code>meet.google.com</code> to <em>Always keep these sites active</em> at <code>chrome://settings/performance</code>. If Chrome discards a tab, Meet Auto Admit detects it and automatically recovers when the tab is restored.</li>
+          <li><strong>Screen lock / system sleep / Chrome closed:</strong> Background operation cannot be guaranteed while the screen is locked or the computer sleeps; monitoring resumes safely on wake. Closing Chrome stops the extension as expected.</li>
+          <li><strong>After updating the extension:</strong> Click refresh on <em>Meet Auto Admit</em> at <code>chrome://extensions</code>. Open Meet tabs are reconciled automatically, and you can also click <em>Check / recover</em> in Diagnostics.</li>
           <li><strong>Built-in Meet alternative:</strong> Check <em>Host controls → Meeting access → Open</em> in Google Meet if your account offers it, allowing link holders to enter without knocking.</li>
         </ul>
       </section>
 
       <footer class="footer">
-        Meet Auto Admit · Local processing · No external tracking
+        Meet Auto Admit · v1.3.0 · Local processing · No external tracking
       </footer>
     </div>
   </body>

@@ -122,3 +122,71 @@ test('formatFriendlyError maps technical errors to clear copy', () => {
     'storage_error'
   );
 });
+
+test('validates new v1.3.0 messages and strips private fields from diagLog and tab records', () => {
+  assert.equal(
+    shared.validateMessagePayload({ type: 'SET_TAB_ENABLED', payload: { tabId: -1, enabled: true } }).ok,
+    false
+  );
+  assert.equal(
+    shared.validateMessagePayload({ type: 'SET_TAB_ENABLED', payload: { tabId: 42, enabled: 'yes' } }).ok,
+    false
+  );
+  assert.deepEqual(
+    shared.validateMessagePayload({ type: 'SET_TAB_ENABLED', payload: { tabId: 42, enabled: false } }),
+    { ok: true, type: 'SET_TAB_ENABLED', payload: { tabId: 42, enabled: false } }
+  );
+  assert.equal(
+    shared.validateMessagePayload({ type: 'REPORT_DIAG', payload: { event: 'unknown', message: 'hi' } }).ok,
+    false
+  );
+  assert.equal(
+    shared.validateMessagePayload({
+      type: 'REGISTER_TAB',
+      payload: {
+        isMeetPage: true,
+        observerActive: true,
+        visibilityState: 'hidden',
+        windowFocused: false,
+        reason: 'resume'
+      }
+    }).ok,
+    true
+  );
+
+  const rawDiag = Array.from({ length: 80 }, (_, i) => ({
+    id: `dg_test_${i}`,
+    event: 'observer_initialized',
+    message: `Event ${i}`,
+    timestamp: 1700000000000 + i,
+    tabId: 12,
+    participantName: 'SECRET NAME',
+    url: 'https://meet.google.com/secret-code'
+  }));
+  const session = shared.sanitizeSessionState({
+    tabsById: {
+      12: {
+        enabled: false,
+        isMeetPage: true,
+        connected: true,
+        observerActive: true,
+        visibilityState: 'hidden',
+        sessionActions: 5,
+        sessionConfirmed: 99
+      }
+    },
+    diagLog: rawDiag
+  });
+
+  assert.equal(session.diagLog.length, shared.MAX_DIAG_ENTRIES);
+  assert.equal('participantName' in session.diagLog[0], false);
+  assert.equal('url' in session.diagLog[0], false);
+  assert.equal(session.tabsById['12'].enabled, false);
+  assert.equal(session.tabsById['12'].sessionConfirmed, 5);
+  assert.equal(session.tabsById['12'].visibilityState, 'hidden');
+  assert.match(shared.formatClockTime(1700000000000), /^\d{2}:\d{2}:\d{2}$/);
+  assert.equal(shared.formatClockTime(null), 'Never');
+  assert.equal(shared.isMeetRoomUrl('https://meet.google.com/abc-defg-hij'), true);
+  assert.equal(shared.isMeetRoomUrl('https://meet.google.com/landing'), false);
+  assert.equal(shared.isMeetRoomUrl('https://example.com/abc-defg-hij'), false);
+});

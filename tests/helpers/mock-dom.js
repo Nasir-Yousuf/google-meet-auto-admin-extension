@@ -181,13 +181,38 @@ function findById(root, id) {
 
 function makeDocument(rootChildren = []) {
   const body = makeElement({ tag: 'BODY' });
+  const listeners = new Map();
+  let focused = true;
+
   const doc = {
     body,
+    hidden: false,
+    visibilityState: 'visible',
     documentElement: makeElement({ tag: 'HTML' }),
     defaultView: {
       getComputedStyle(el) {
         return el._style || { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' };
       }
+    },
+    hasFocus() {
+      return focused;
+    },
+    _setFocused(flag) {
+      focused = Boolean(flag);
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (listeners.has(type)) listeners.get(type).delete(fn);
+    },
+    _dispatch(type, event = {}) {
+      if (!listeners.has(type)) return;
+      for (const fn of [...listeners.get(type)]) fn(event);
+    },
+    _listenerCount(type) {
+      return listeners.has(type) ? listeners.get(type).size : 0;
     },
     createElement(tag) {
       return makeElement({ tag, ownerDocument: doc });
@@ -281,22 +306,46 @@ function createStorageArea(initial = {}, areaName, changeListeners, errorRef) {
   };
 }
 
-function createChromeMock({ initialLocal = {}, initialSession = {}, extensionId = 'ext-test-id' } = {}) {
+function createChromeMock({
+  initialLocal = {},
+  initialSession = {},
+  initialTabs = [],
+  extensionId = 'ext-test-id'
+} = {}) {
   const changeListeners = [];
   const messageListeners = [];
   const installedListeners = [];
   const startupListeners = [];
+  const tabUpdatedListeners = [];
+  const tabActivatedListeners = [];
+  const tabReplacedListeners = [];
   const tabRemovedListeners = [];
+  const windowFocusListeners = [];
+  const alarmListeners = [];
+
+  const tabsStore = structuredClone(initialTabs);
+  const alarmsCreated = [];
+  const injectedScripts = [];
+  const tabMessages = [];
+  let tabMessageHandler = null;
 
   const badge = { text: '', color: '', textColor: '' };
+  const badgesByTab = {};
+
   const runtime = {
     id: extensionId,
     lastError: null,
-    getManifest: () => ({ version: '1.1.0' }),
+    getManifest: () => ({ version: '1.3.0' }),
     getURL: (p) => `chrome-extension://${extensionId}/${p}`,
     onInstalled: { addListener: (fn) => installedListeners.push(fn) },
     onStartup: { addListener: (fn) => startupListeners.push(fn) },
-    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onMessage: {
+      addListener: (fn) => messageListeners.push(fn),
+      removeListener: (fn) => {
+        const idx = messageListeners.indexOf(fn);
+        if (idx >= 0) messageListeners.splice(idx, 1);
+      }
+    },
     sendMessage(msg, cb, customSender) {
       const sender = customSender || { id: extensionId };
       let responded = false;
@@ -305,7 +354,11 @@ function createChromeMock({ initialLocal = {}, initialSession = {}, extensionId 
         responded = true;
         if (cb) cb(res);
       };
-      for (const fn of messageListeners) {
+      if (messageListeners.length === 0) {
+        if (cb) cb(undefined);
+        return;
+      }
+      for (const fn of [...messageListeners]) {
         const asyncResp = fn(msg, sender, sendResponse);
         if (!asyncResp && !responded && cb) {
           cb(undefined);
@@ -318,30 +371,148 @@ function createChromeMock({ initialLocal = {}, initialSession = {}, extensionId 
   const local = createStorageArea(initialLocal, 'local', changeListeners, errorRef);
   const session = createStorageArea(initialSession, 'session', changeListeners, errorRef);
 
+  function matchTabUrl(tabUrl, pattern) {
+    if (!pattern) return true;
+    if (!tabUrl) return false;
+    if (pattern.endsWith('*')) {
+      return tabUrl.startsWith(pattern.slice(0, -1));
+    }
+    return tabUrl === pattern;
+  }
+
   return {
     chrome: {
       runtime,
       storage: {
         local,
         session,
-        onChanged: { addListener: (fn) => changeListeners.push(fn) }
+        onChanged: {
+          addListener: (fn) => changeListeners.push(fn),
+          removeListener: (fn) => {
+            const idx = changeListeners.indexOf(fn);
+            if (idx >= 0) changeListeners.splice(idx, 1);
+          }
+        }
       },
       action: {
-        setBadgeText: ({ text }) => { badge.text = text; },
-        setBadgeBackgroundColor: ({ color }) => { badge.color = color; },
-        setBadgeTextColor: ({ color }) => { badge.textColor = color; }
+        setBadgeText: ({ text, tabId }) => {
+          if (Number.isInteger(tabId)) {
+            badgesByTab[tabId] = { ...(badgesByTab[tabId] || {}), text };
+          } else {
+            badge.text = text;
+          }
+        },
+        setBadgeBackgroundColor: ({ color, tabId }) => {
+          if (Number.isInteger(tabId)) {
+            badgesByTab[tabId] = { ...(badgesByTab[tabId] || {}), color };
+          } else {
+            badge.color = color;
+          }
+        },
+        setBadgeTextColor: ({ color, tabId }) => {
+          if (Number.isInteger(tabId)) {
+            badgesByTab[tabId] = { ...(badgesByTab[tabId] || {}), textColor: color };
+          } else {
+            badge.textColor = color;
+          }
+        }
       },
       tabs: {
+        query: (queryInfo, cb) => {
+          const info = queryInfo || {};
+          const res = tabsStore.filter((t) => {
+            if (info.url && !matchTabUrl(t.url, info.url)) return false;
+            if (typeof info.active === 'boolean' && Boolean(t.active) !== info.active) return false;
+            return true;
+          });
+          queueMicrotask(() => cb(structuredClone(res)));
+        },
+        get: (tabId, cb) => {
+          const found = tabsStore.find((t) => t.id === tabId) || null;
+          queueMicrotask(() => {
+            if (!found) {
+              runtime.lastError = { message: `No tab with id: ${tabId}` };
+              cb(undefined);
+              runtime.lastError = null;
+              return;
+            }
+            cb(structuredClone(found));
+          });
+        },
+        sendMessage: (tabId, msg, cb) => {
+          tabMessages.push({ tabId, msg });
+          queueMicrotask(() => {
+            if (typeof tabMessageHandler === 'function') {
+              const res = tabMessageHandler(tabId, msg);
+              if (res && res.__lastError) {
+                runtime.lastError = { message: res.__lastError };
+                if (cb) cb(undefined);
+                runtime.lastError = null;
+                return;
+              }
+              if (cb) cb(res);
+              return;
+            }
+            runtime.lastError = { message: 'Could not establish connection. Receiving end does not exist.' };
+            if (cb) cb(undefined);
+            runtime.lastError = null;
+          });
+        },
+        onUpdated: { addListener: (fn) => tabUpdatedListeners.push(fn) },
+        onActivated: { addListener: (fn) => tabActivatedListeners.push(fn) },
+        onReplaced: { addListener: (fn) => tabReplacedListeners.push(fn) },
         onRemoved: { addListener: (fn) => tabRemovedListeners.push(fn) }
+      },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        onFocusChanged: { addListener: (fn) => windowFocusListeners.push(fn) }
+      },
+      alarms: {
+        create: (name, info) => {
+          alarmsCreated.push({ name, info });
+        },
+        onAlarm: { addListener: (fn) => alarmListeners.push(fn) }
+      },
+      scripting: {
+        executeScript: (details, cb) => {
+          injectedScripts.push(details);
+          queueMicrotask(() => {
+            if (cb) cb([]);
+          });
+        }
       }
     },
     _badge: badge,
+    _badgesByTab: badgesByTab,
+    _tabs: tabsStore,
+    _alarmsCreated: alarmsCreated,
+    _injectedScripts: injectedScripts,
+    _tabMessages: tabMessages,
+    _setTabMessageHandler: (fn) => {
+      tabMessageHandler = fn;
+    },
     _errorRef: errorRef,
     _local: local,
     _session: session,
+    _messageListenerCount: () => messageListeners.length,
+    _storageListenerCount: () => changeListeners.length,
     _triggerInstalled: () => installedListeners.forEach((fn) => fn({ reason: 'install' })),
     _triggerStartup: () => startupListeners.forEach((fn) => fn()),
-    _triggerTabRemoved: (tabId) => tabRemovedListeners.forEach((fn) => fn(tabId)),
+    _triggerTabUpdated: (tabId, changeInfo, tab) => {
+      const idx = tabsStore.findIndex((t) => t.id === tabId);
+      if (idx >= 0 && tab) tabsStore[idx] = structuredClone(tab);
+      tabUpdatedListeners.forEach((fn) => fn(tabId, changeInfo, tab));
+    },
+    _triggerTabActivated: (activeInfo) => tabActivatedListeners.forEach((fn) => fn(activeInfo)),
+    _triggerTabReplaced: (addedTabId, removedTabId) =>
+      tabReplacedListeners.forEach((fn) => fn(addedTabId, removedTabId)),
+    _triggerTabRemoved: (tabId) => {
+      const idx = tabsStore.findIndex((t) => t.id === tabId);
+      if (idx >= 0) tabsStore.splice(idx, 1);
+      tabRemovedListeners.forEach((fn) => fn(tabId));
+    },
+    _triggerWindowFocusChanged: (windowId) => windowFocusListeners.forEach((fn) => fn(windowId)),
+    _triggerAlarm: (alarm) => alarmListeners.forEach((fn) => fn(alarm)),
     _sendFromSender(msg, sender) {
       return new Promise((resolve) => {
         runtime.sendMessage(msg, (res) => resolve(res), sender);
@@ -356,7 +527,7 @@ function createChromeMock({ initialLocal = {}, initialSession = {}, extensionId 
   };
 }
 
-function flushMicrotasks(ticks = 6) {
+function flushMicrotasks(ticks = 8) {
   let p = Promise.resolve();
   for (let i = 0; i < ticks; i += 1) {
     p = p.then(() => new Promise((r) => setImmediate(r)));

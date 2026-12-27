@@ -8,21 +8,36 @@ const shared = globalThis.MeetAutoAdmitShared;
 const {
   MESSAGE_TYPES,
   TAB_STATES,
+  TAB_VISIBILITY_STATES,
+  DIAG_EVENTS,
   ACTIVITY_TYPES,
   DEFAULT_SETTINGS,
   STORAGE_LOCAL_KEYS,
   SESSION_DEFAULTS,
   MAX_ACTIVITY_ENTRIES,
+  MAX_DIAG_ENTRIES,
   sanitizeSettings,
   sanitizeStats,
+  sanitizeTabRecord,
   sanitizeSessionState,
   sanitizeActivityEntry,
+  sanitizeDiagEntry,
   validateMessagePayload,
   formatFriendlyError,
-  formatActionMessage
+  formatActionMessage,
+  isMeetRoomUrl
 } = shared;
 
+const RECONCILE_ALARM = 'meet-auto-admit-reconcile';
+const RECONCILE_PERIOD_MINUTES = 1; // Compatible with Chrome 102+ (no keep-alive hack).
+const MEET_URL_PATTERN = 'https://meet.google.com/*';
+const WINDOW_ID_NONE =
+  chrome.windows && typeof chrome.windows.WINDOW_ID_NONE === 'number'
+    ? chrome.windows.WINDOW_ID_NONE
+    : -1;
+
 let operationChain = Promise.resolve();
+const recoveringTabs = new Set(); // Per-turn deduplication only; never relied upon across restarts.
 
 function withLock(fn) {
   const next = operationChain.then(fn, fn);
@@ -78,17 +93,28 @@ function storageRemove(area, keys) {
   });
 }
 
-function updateBadge(enabled) {
+function applyBadge(enabled, tabId) {
   if (!chrome.action || typeof chrome.action.setBadgeText !== 'function') return;
   const isOn = Boolean(enabled);
+  const scope = Number.isInteger(tabId) && tabId >= 0 ? { tabId } : {};
   try {
-    chrome.action.setBadgeText({ text: isOn ? 'ON' : 'OFF' });
-    chrome.action.setBadgeBackgroundColor({ color: isOn ? '#16a34a' : '#64748b' });
+    chrome.action.setBadgeText({ ...scope, text: isOn ? 'ON' : 'OFF' });
+    chrome.action.setBadgeBackgroundColor({ ...scope, color: isOn ? '#16a34a' : '#64748b' });
     if (typeof chrome.action.setBadgeTextColor === 'function') {
-      chrome.action.setBadgeTextColor({ color: '#ffffff' });
+      chrome.action.setBadgeTextColor({ ...scope, color: '#ffffff' });
     }
   } catch {
     // Badge API failure must never break service worker logic.
+  }
+}
+
+function clearTabBadge(tabId) {
+  if (!chrome.action || typeof chrome.action.setBadgeText !== 'function') return;
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  try {
+    chrome.action.setBadgeText({ tabId, text: '' });
+  } catch {
+    // Ignore badge cleanup errors on closed tabs.
   }
 }
 
@@ -118,10 +144,42 @@ async function writeSessionState(session) {
   await storageSet(area, sanitizeSessionState(session));
 }
 
+function getEffectiveEnabled(rec, settings) {
+  if (rec && typeof rec.enabled === 'boolean') return rec.enabled;
+  return Boolean(settings && settings.enabled);
+}
+
 function prependActivity(list, entry) {
   const safe = sanitizeActivityEntry(entry);
   if (!safe) return list;
   return [safe, ...list].slice(0, MAX_ACTIVITY_ENTRIES);
+}
+
+function appendDiag(session, event, message, tabId, now, dedupeWindowMs) {
+  const list = Array.isArray(session.diagLog) ? session.diagLog : [];
+  const windowMs = typeof dedupeWindowMs === 'number' ? dedupeWindowMs : 2000;
+  const safeTabId = Number.isInteger(tabId) && tabId >= 0 ? tabId : null;
+
+  if (windowMs > 0 && list.length > 0) {
+    for (let i = 0; i < Math.min(list.length, 8); i += 1) {
+      const prev = list[i];
+      const prevTab = Number.isInteger(prev.tabId) ? prev.tabId : null;
+      if (prev.event === event && prevTab === safeTabId && now - prev.timestamp < windowMs) {
+        return false;
+      }
+    }
+  }
+
+  const entry = sanitizeDiagEntry({
+    id: `dg_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    event,
+    message,
+    timestamp: now,
+    ...(safeTabId !== null ? { tabId: safeTabId } : {})
+  });
+  if (!entry) return false;
+  session.diagLog = [entry, ...list].slice(0, MAX_DIAG_ENTRIES);
+  return true;
 }
 
 function isDuplicateRecent(list, type, tabId, windowMs, now) {
@@ -143,16 +201,359 @@ function ensureTabRecord(session, tabId, now) {
   const key = String(tabId);
   const existing = session.tabsById[key];
   if (existing) return existing;
-  const created = {
+  const created = sanitizeTabRecord(tabId, {
+    tabId,
     state: TAB_STATES.IDLE,
     isMeetPage: true,
+    connected: false,
+    observerActive: false,
+    visibilityState: TAB_VISIBILITY_STATES.UNKNOWN,
+    windowFocused: null,
+    discarded: false,
     sessionActions: 0,
     sessionConfirmed: 0,
     note: '',
     updatedAt: now
-  };
+  });
   session.tabsById[key] = created;
   return created;
+}
+
+function sendTabMessage(tabId, message) {
+  return new Promise((resolve) => {
+    if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') {
+      resolve({ ok: false, error: 'tabs_send_unavailable' });
+      return;
+    }
+    try {
+      chrome.tabs.sendMessage(tabId, message, (response) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve({
+            ok: false,
+            error: chrome.runtime.lastError.message || 'receiving end does not exist'
+          });
+          return;
+        }
+        resolve(response || { ok: false, error: 'no_response' });
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err && err.message ? err.message : 'send_failed' });
+    }
+  });
+}
+
+function queryMeetTabs() {
+  return new Promise((resolve) => {
+    if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+      resolve([]);
+      return;
+    }
+    try {
+      chrome.tabs.query({ url: MEET_URL_PATTERN }, (tabs) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve([]);
+          return;
+        }
+        resolve(Array.isArray(tabs) ? tabs : []);
+      });
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+function getTabById(tabId) {
+  return new Promise((resolve) => {
+    if (!chrome.tabs || typeof chrome.tabs.get !== 'function') {
+      resolve(null);
+      return;
+    }
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(tab || null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function injectContentScripts(tabId) {
+  return new Promise((resolve) => {
+    if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+      resolve({ ok: false, error: 'scripting_unavailable' });
+      return;
+    }
+    try {
+      chrome.scripting.executeScript(
+        {
+          target: { tabId },
+          files: ['shared.js', 'matcher.js', 'content.js']
+        },
+        () => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message || 'inject_failed' });
+            return;
+          }
+          resolve({ ok: true });
+        }
+      );
+    } catch (err) {
+      resolve({ ok: false, error: err && err.message ? err.message : 'inject_failed' });
+    }
+  });
+}
+
+function isMissingReceiverError(errorText) {
+  const lower = String(errorText || '').toLowerCase();
+  return (
+    lower.includes('receiving end does not exist') ||
+    lower.includes('could not establish connection') ||
+    lower.includes('no_response')
+  );
+}
+
+async function pushSyncToTab(tabId, settings, rec) {
+  if (!Number.isInteger(tabId) || tabId < 0) return { ok: false };
+  const effectiveEnabled = getEffectiveEnabled(rec, settings);
+  return sendTabMessage(tabId, {
+    type: MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: {
+      tabId,
+      enabled: effectiveEnabled,
+      settings,
+      ...(typeof (rec && rec.windowFocused) === 'boolean' ? { windowFocused: rec.windowFocused } : {})
+    }
+  });
+}
+
+async function ensureContentScriptReady(tabId, options) {
+  if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, reason: 'invalid_tab' };
+  const opts = options || {};
+  if (recoveringTabs.has(tabId) && !opts.force) {
+    return { ok: true, skipped: 'in_progress' };
+  }
+
+  recoveringTabs.add(tabId);
+  try {
+    const tab = opts.tab || (await getTabById(tabId));
+    const now = Date.now();
+
+    if (tab) {
+      if (tab.url && !isMeetRoomUrl(tab.url)) {
+        await withLock(async () => {
+          const session = await readSessionState();
+          const key = String(tabId);
+          if (Object.prototype.hasOwnProperty.call(session.tabsById, key)) {
+            delete session.tabsById[key];
+            await writeSessionState(session);
+          }
+        });
+        clearTabBadge(tabId);
+        return { ok: false, reason: 'not_meet_room' };
+      }
+
+      if (tab.discarded) {
+        await withLock(async () => {
+          const session = await readSessionState();
+          const rec = ensureTabRecord(session, tabId, now);
+          const wasDiscarded = rec.discarded;
+          rec.isMeetPage = true;
+          rec.discarded = true;
+          rec.connected = false;
+          rec.observerActive = false;
+          rec.visibilityState = TAB_VISIBILITY_STATES.DISCARDED;
+          rec.note = 'Tab discarded by Chrome';
+          rec.updatedAt = now;
+          if (!wasDiscarded) {
+            appendDiag(session, DIAG_EVENTS.TAB_DISCARDED, 'Meet tab discarded by Chrome', tabId, now, 10000);
+          }
+          await writeSessionState(session);
+        });
+        return { ok: false, reason: 'discarded' };
+      }
+    }
+
+    const ping = await sendTabMessage(tabId, {
+      type: MESSAGE_TYPES.PING_CONTENT,
+      payload: {}
+    });
+
+    if (ping && ping.ok === true) {
+      const syncInfo = await withLock(async () => {
+        const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+        const rec = ensureTabRecord(session, tabId, now);
+        const wasDisconnected = !rec.connected;
+        rec.isMeetPage = typeof ping.isMeetPage === 'boolean' ? ping.isMeetPage : true;
+        rec.connected = true;
+        rec.discarded = false;
+        if (typeof ping.observerActive === 'boolean') rec.observerActive = ping.observerActive;
+        if (ping.visibilityState && Object.values(TAB_VISIBILITY_STATES).includes(ping.visibilityState)) {
+          rec.visibilityState = ping.visibilityState;
+        }
+        if (typeof ping.windowFocused === 'boolean') rec.windowFocused = ping.windowFocused;
+        if (Number.isFinite(Number(ping.lastDomObservationAt)) && Number(ping.lastDomObservationAt) > 0) {
+          rec.lastDomObservationAt = Math.floor(Number(ping.lastDomObservationAt));
+        }
+        if (Number.isFinite(Number(ping.lastActionAt)) && Number(ping.lastActionAt) > 0) {
+          rec.lastActionAt = Math.floor(Number(ping.lastActionAt));
+        }
+        if (ping.lastActionKind === 'admit' || ping.lastActionKind === 'admitAll') {
+          rec.lastActionKind = ping.lastActionKind;
+        }
+        rec.lastHeartbeatAt = now;
+        rec.updatedAt = now;
+
+        const enabled = getEffectiveEnabled(rec, settings);
+        if (!enabled) {
+          rec.state = TAB_STATES.PAUSED;
+          rec.note = 'Automation is paused';
+        } else if (rec.state === TAB_STATES.IDLE || rec.note === 'Tab discarded by Chrome') {
+          rec.state = TAB_STATES.WAITING;
+          rec.note = 'Waiting for participants';
+        }
+
+        if (wasDisconnected) {
+          appendDiag(session, DIAG_EVENTS.CONTENT_CONNECTED, 'Content script connected', tabId, now, 10000);
+        }
+        await writeSessionState(session);
+        return { settings, rec, enabled };
+      });
+
+      applyBadge(syncInfo.enabled, tabId);
+      await pushSyncToTab(tabId, syncInfo.settings, syncInfo.rec);
+      return { ok: true, recovered: false, enabled: syncInfo.enabled };
+    }
+
+    if (!isMissingReceiverError(ping && ping.error)) {
+      return { ok: false, reason: ping ? ping.error : 'ping_failed' };
+    }
+
+    const injectRes = await injectContentScripts(tabId);
+    if (!injectRes.ok) {
+      await withLock(async () => {
+        const session = await readSessionState();
+        const rec = ensureTabRecord(session, tabId, now);
+        rec.connected = false;
+        rec.observerActive = false;
+        const friendly = formatFriendlyError(injectRes.error);
+        rec.lastError = { code: friendly.code, message: friendly.message, timestamp: now };
+        rec.updatedAt = now;
+        appendDiag(
+          session,
+          DIAG_EVENTS.ERROR,
+          `Content script recovery failed: ${friendly.message}`,
+          tabId,
+          now,
+          15000
+        );
+        await writeSessionState(session);
+      });
+      return { ok: false, reason: injectRes.error };
+    }
+
+    const syncInfo = await withLock(async () => {
+      const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+      const rec = ensureTabRecord(session, tabId, now);
+      rec.isMeetPage = true;
+      rec.connected = true;
+      rec.discarded = false;
+      rec.lastHeartbeatAt = now;
+      rec.updatedAt = now;
+      appendDiag(session, DIAG_EVENTS.CONTENT_INJECTED, 'Content script injected (recovery)', tabId, now, 5000);
+      await writeSessionState(session);
+      return { settings, rec, enabled: getEffectiveEnabled(rec, settings) };
+    });
+
+    applyBadge(syncInfo.enabled, tabId);
+    await pushSyncToTab(tabId, syncInfo.settings, syncInfo.rec);
+    return { ok: true, recovered: true, enabled: syncInfo.enabled };
+  } finally {
+    recoveringTabs.delete(tabId);
+  }
+}
+
+async function discoverAndReconcileTabs(reason) {
+  if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+    return [];
+  }
+  const tabs = await queryMeetTabs();
+  const liveRoomTabs = [];
+  const liveRoomIds = new Set();
+
+  for (const tab of tabs) {
+    if (!tab || !Number.isInteger(tab.id) || tab.id < 0) continue;
+    if (isMeetRoomUrl(tab.url || '')) {
+      liveRoomTabs.push(tab);
+      liveRoomIds.add(tab.id);
+    }
+  }
+
+  const now = Date.now();
+  await withLock(async () => {
+    const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+    let changed = false;
+
+    for (const key of Object.keys(session.tabsById)) {
+      const id = Number(key);
+      if (tabs.length > 0 || reason === 'alarm' || reason === 'startup' || reason === 'install') {
+        if (!liveRoomIds.has(id)) {
+          delete session.tabsById[key];
+          clearTabBadge(id);
+          changed = true;
+        }
+      }
+    }
+
+    for (const tab of liveRoomTabs) {
+      const existed = Object.prototype.hasOwnProperty.call(session.tabsById, String(tab.id));
+      const rec = ensureTabRecord(session, tab.id, now);
+      if (!existed) {
+        appendDiag(session, DIAG_EVENTS.MEET_DETECTED, 'Meet tab detected', tab.id, now, 5000);
+        changed = true;
+      }
+      rec.isMeetPage = true;
+      if (tab.discarded) {
+        if (!rec.discarded) {
+          appendDiag(session, DIAG_EVENTS.TAB_DISCARDED, 'Meet tab discarded by Chrome', tab.id, now, 10000);
+        }
+        rec.discarded = true;
+        rec.connected = false;
+        rec.observerActive = false;
+        rec.visibilityState = TAB_VISIBILITY_STATES.DISCARDED;
+        rec.note = 'Tab discarded by Chrome';
+        rec.updatedAt = now;
+        changed = true;
+      }
+      applyBadge(getEffectiveEnabled(rec, settings), tab.id);
+    }
+
+    if (changed) {
+      await writeSessionState(session);
+    }
+  });
+
+  // Check/recover each non-discarded Meet tab outside the storage lock.
+  for (const tab of liveRoomTabs) {
+    if (!tab.discarded) {
+      await ensureContentScriptReady(tab.id, { tab, reason });
+    }
+  }
+
+  return liveRoomTabs.map((t) => t.id);
+}
+
+function ensureReconcileAlarm() {
+  if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
+  try {
+    chrome.alarms.create(RECONCILE_ALARM, { periodInMinutes: RECONCILE_PERIOD_MINUTES });
+  } catch {
+    // Ignore alarm registration errors on restricted runtimes.
+  }
 }
 
 async function initializeOrMigrate() {
@@ -173,15 +574,15 @@ async function initializeOrMigrate() {
     await storageRemove(chrome.storage.local, legacyKeys);
   }
 
-  updateBadge(settings.enabled);
+  applyBadge(settings.enabled);
 }
 
 async function syncBadgeFromStorage() {
   try {
     const raw = await storageGet(chrome.storage.local, { enabled: DEFAULT_SETTINGS.enabled });
-    updateBadge(typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_SETTINGS.enabled);
+    applyBadge(typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_SETTINGS.enabled);
   } catch {
-    updateBadge(DEFAULT_SETTINGS.enabled);
+    applyBadge(DEFAULT_SETTINGS.enabled);
   }
 }
 
@@ -201,12 +602,153 @@ async function handleMessage(type, payload, sender) {
       return { ok: true, settings, stats, session };
     }
 
+    case MESSAGE_TYPES.REGISTER_TAB: {
+      const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+      if (tabId === null) {
+        return {
+          ok: true,
+          tabId: null,
+          enabled: settings.enabled,
+          settings
+        };
+      }
+
+      if (!payload.isMeetPage) {
+        const key = String(tabId);
+        if (Object.prototype.hasOwnProperty.call(session.tabsById, key)) {
+          delete session.tabsById[key];
+          await writeSessionState(session);
+        }
+        clearTabBadge(tabId);
+        return {
+          ok: true,
+          tabId,
+          enabled: settings.enabled,
+          settings
+        };
+      }
+
+      const existed = Object.prototype.hasOwnProperty.call(session.tabsById, String(tabId));
+      const rec = ensureTabRecord(session, tabId, now);
+      const wasObserverActive = rec.observerActive;
+      const wasConnected = rec.connected;
+
+      rec.isMeetPage = true;
+      rec.connected = true;
+      rec.discarded = false;
+      rec.observerActive = payload.observerActive;
+      rec.visibilityState = payload.visibilityState;
+      if (typeof payload.windowFocused === 'boolean') rec.windowFocused = payload.windowFocused;
+      if (payload.lastDomObservationAt) rec.lastDomObservationAt = payload.lastDomObservationAt;
+      if (payload.lastActionAt) rec.lastActionAt = payload.lastActionAt;
+      if (payload.lastActionKind) rec.lastActionKind = payload.lastActionKind;
+      rec.lastHeartbeatAt = now;
+      rec.updatedAt = now;
+
+      const effectiveEnabled = getEffectiveEnabled(rec, settings);
+      rec.state = effectiveEnabled
+        ? (rec.state === TAB_STATES.PAUSED || rec.state === TAB_STATES.IDLE ? TAB_STATES.WAITING : rec.state)
+        : TAB_STATES.PAUSED;
+      rec.note = effectiveEnabled
+        ? (rec.note === 'Automation is paused' || !rec.note ? 'Waiting for participants' : rec.note)
+        : 'Automation is paused';
+
+      if (!existed) {
+        appendDiag(session, DIAG_EVENTS.MEET_DETECTED, 'Meet tab detected', tabId, now, 5000);
+      }
+      if (!wasConnected || payload.reason === 'resume' || payload.reason === 'pageshow') {
+        appendDiag(
+          session,
+          payload.reason === 'resume' ? DIAG_EVENTS.TAB_RESUMED : DIAG_EVENTS.CONTENT_CONNECTED,
+          payload.reason === 'resume' ? 'Meet tab resumed; content script connected' : 'Content script connected',
+          tabId,
+          now,
+          5000
+        );
+      }
+      if (payload.observerActive && !wasObserverActive) {
+        appendDiag(session, DIAG_EVENTS.OBSERVER_INITIALIZED, 'DOM observer initialized', tabId, now, 5000);
+      }
+
+      await writeSessionState(session);
+      applyBadge(effectiveEnabled, tabId);
+      return {
+        ok: true,
+        tabId,
+        enabled: effectiveEnabled,
+        settings,
+        windowFocused: rec.windowFocused
+      };
+    }
+
+    case MESSAGE_TYPES.SET_TAB_ENABLED: {
+      const [{ settings, stats }, session] = await Promise.all([
+        readLocalState(),
+        readSessionState()
+      ]);
+      const targetTabId = payload.tabId;
+      const rec = ensureTabRecord(session, targetTabId, now);
+      const prevEnabled = getEffectiveEnabled(rec, settings);
+
+      rec.enabled = payload.enabled;
+      rec.isMeetPage = true;
+      rec.state = payload.enabled ? TAB_STATES.WAITING : TAB_STATES.PAUSED;
+      rec.note = payload.enabled ? 'Waiting for participants' : 'Automation is paused';
+      rec.updatedAt = now;
+
+      const localUpdates = {};
+      if (prevEnabled !== payload.enabled) {
+        localUpdates.recentActivity = prependActivity(stats.recentActivity, {
+          id: `tcfg_${now.toString(36)}`,
+          type: payload.enabled
+            ? ACTIVITY_TYPES.AUTOMATION_ENABLED
+            : ACTIVITY_TYPES.AUTOMATION_PAUSED,
+          count: 0,
+          status: payload.enabled ? 'active' : 'paused',
+          message: payload.enabled ? 'Automation enabled for tab' : 'Automation paused for tab',
+          timestamp: now,
+          tabId: targetTabId
+        });
+        appendDiag(
+          session,
+          payload.enabled ? DIAG_EVENTS.TAB_ENABLED : DIAG_EVENTS.TAB_PAUSED,
+          payload.enabled ? 'Meeting automation enabled' : 'Meeting automation paused',
+          targetTabId,
+          now,
+          1000
+        );
+      }
+
+      await Promise.all([
+        Object.keys(localUpdates).length > 0 ? storageSet(chrome.storage.local, localUpdates) : Promise.resolve(),
+        writeSessionState(session)
+      ]);
+      applyBadge(payload.enabled, targetTabId);
+
+      // Return sync instruction so caller runs sendMessage outside the storage lock.
+      return {
+        ok: true,
+        tabId: targetTabId,
+        enabled: payload.enabled,
+        _syncTargets: [{ tabId: targetTabId, settings, rec: { ...rec } }]
+      };
+    }
+
     case MESSAGE_TYPES.UPDATE_SETTINGS: {
-      const { settings, stats } = await readLocalState();
+      const [{ settings, stats }, session] = await Promise.all([
+        readLocalState(),
+        readSessionState()
+      ]);
       const nextSettings = sanitizeSettings({ ...settings, ...payload });
       const updates = { ...nextSettings };
+      const enabledChanged =
+        Object.prototype.hasOwnProperty.call(payload, 'enabled') &&
+        payload.enabled !== settings.enabled;
 
-      if (Object.prototype.hasOwnProperty.call(payload, 'enabled') && payload.enabled !== settings.enabled) {
+      const syncTargets = [];
+      let sessionChanged = false;
+
+      if (enabledChanged) {
         const eventType = nextSettings.enabled
           ? ACTIVITY_TYPES.AUTOMATION_ENABLED
           : ACTIVITY_TYPES.AUTOMATION_PAUSED;
@@ -218,24 +760,38 @@ async function handleMessage(type, payload, sender) {
           message: nextSettings.enabled ? 'Automation enabled' : 'Automation paused',
           timestamp: now
         });
-
-        const session = await readSessionState();
-        for (const key of Object.keys(session.tabsById)) {
-          const rec = session.tabsById[key];
-          if (rec.isMeetPage) {
-            rec.state = nextSettings.enabled ? TAB_STATES.WAITING : TAB_STATES.PAUSED;
-            rec.note = nextSettings.enabled ? 'Waiting for participants' : 'Automation is paused';
-            rec.updatedAt = now;
-          }
-        }
-        await writeSessionState(session);
       }
 
-      await storageSet(chrome.storage.local, updates);
-      updateBadge(nextSettings.enabled);
-      if (nextSettings.enabled) startBackgroundPulse();
-      else stopBackgroundPulse();
-      return { ok: true, settings: nextSettings };
+      for (const key of Object.keys(session.tabsById)) {
+        const rec = session.tabsById[key];
+        if (!rec || !rec.isMeetPage) continue;
+        const targetId = Number(key);
+        if (enabledChanged && rec.enabled === null) {
+          rec.state = nextSettings.enabled ? TAB_STATES.WAITING : TAB_STATES.PAUSED;
+          rec.note = nextSettings.enabled ? 'Waiting for participants' : 'Automation is paused';
+          rec.updatedAt = now;
+          appendDiag(
+            session,
+            nextSettings.enabled ? DIAG_EVENTS.TAB_ENABLED : DIAG_EVENTS.TAB_PAUSED,
+            nextSettings.enabled ? 'Automation enabled (default)' : 'Automation paused (default)',
+            targetId,
+            now,
+            1000
+          );
+          applyBadge(nextSettings.enabled, targetId);
+          sessionChanged = true;
+        }
+        if (!rec.discarded) {
+          syncTargets.push({ tabId: targetId, settings: nextSettings, rec: { ...rec } });
+        }
+      }
+
+      await Promise.all([
+        storageSet(chrome.storage.local, updates),
+        sessionChanged ? writeSessionState(session) : Promise.resolve()
+      ]);
+      applyBadge(nextSettings.enabled);
+      return { ok: true, settings: nextSettings, _syncTargets: syncTargets };
     }
 
     case MESSAGE_TYPES.REPORT_ACTION: {
@@ -269,10 +825,15 @@ async function handleMessage(type, payload, sender) {
         const rec = ensureTabRecord(session, tabId, now);
         rec.state = TAB_STATES.ACTION_PERFORMED;
         rec.isMeetPage = true;
+        rec.connected = true;
         rec.sessionActions += count;
+        rec.lastActionAt = now;
+        rec.lastActionKind = payload.kind;
         rec.note = msg;
         rec.updatedAt = now;
       }
+
+      appendDiag(session, DIAG_EVENTS.ACTION_PERFORMED, msg, tabId, now, 0);
 
       await Promise.all([
         storageSet(chrome.storage.local, {
@@ -338,6 +899,8 @@ async function handleMessage(type, payload, sender) {
         rec.updatedAt = now;
       }
 
+      appendDiag(session, DIAG_EVENTS.ACTION_CONFIRMED, confirmMsg, tabId, now, 0);
+
       await Promise.all([
         storageSet(chrome.storage.local, {
           totalConfirmed: nextConfirmed,
@@ -393,6 +956,8 @@ async function handleMessage(type, payload, sender) {
         rec.updatedAt = now;
       }
 
+      appendDiag(session, DIAG_EVENTS.ACTION_STILL_VISIBLE, warnMsg, tabId, now, 3000);
+
       await Promise.all([
         storageSet(chrome.storage.local, { recentActivity: finalActivity }),
         writeSessionState(session)
@@ -401,7 +966,7 @@ async function handleMessage(type, payload, sender) {
     }
 
     case MESSAGE_TYPES.REPORT_VIEW_ALL: {
-      const { stats } = await readLocalState();
+      const [{ stats }, session] = await Promise.all([readLocalState(), readSessionState()]);
       if (!isDuplicateRecent(stats.recentActivity, ACTIVITY_TYPES.VIEW_ALL_OPENED, tabId, 5000, now)) {
         const nextActivity = prependActivity(stats.recentActivity, {
           id: `va_${now.toString(36)}`,
@@ -412,7 +977,11 @@ async function handleMessage(type, payload, sender) {
           timestamp: now,
           ...(tabId !== null ? { tabId } : {})
         });
-        await storageSet(chrome.storage.local, { recentActivity: nextActivity });
+        appendDiag(session, DIAG_EVENTS.VIEW_ALL_OPENED, 'Waiting list opened', tabId, now, 5000);
+        await Promise.all([
+          storageSet(chrome.storage.local, { recentActivity: nextActivity }),
+          writeSessionState(session)
+        ]);
       }
       return { ok: true };
     }
@@ -423,10 +992,16 @@ async function handleMessage(type, payload, sender) {
         const rec = ensureTabRecord(session, tabId, now);
         rec.state = payload.state;
         rec.isMeetPage = payload.isMeetPage;
+        rec.connected = true;
+        rec.discarded = false;
         rec.note = payload.note;
+        rec.lastHeartbeatAt = now;
         rec.updatedAt = now;
+        if (typeof payload.observerActive === 'boolean') rec.observerActive = payload.observerActive;
+        if (payload.visibilityState) rec.visibilityState = payload.visibilityState;
+        if (typeof payload.windowFocused === 'boolean') rec.windowFocused = payload.windowFocused;
+        if (payload.lastDomObservationAt) rec.lastDomObservationAt = payload.lastDomObservationAt;
         await writeSessionState(session);
-        if (payload.isMeetPage) startBackgroundPulse();
       }
 
       if (payload.logEvent && payload.note) {
@@ -452,6 +1027,40 @@ async function handleMessage(type, payload, sender) {
       return { ok: true };
     }
 
+    case MESSAGE_TYPES.REPORT_DIAG: {
+      const session = await readSessionState();
+      if (tabId !== null) {
+        const rec = ensureTabRecord(session, tabId, now);
+        rec.connected = true;
+        rec.lastHeartbeatAt = now;
+        rec.updatedAt = now;
+        if (typeof payload.observerActive === 'boolean') rec.observerActive = payload.observerActive;
+        if (payload.visibilityState) {
+          rec.visibilityState = payload.visibilityState;
+          if (payload.visibilityState !== TAB_VISIBILITY_STATES.DISCARDED) {
+            rec.discarded = false;
+          }
+        }
+        if (payload.lastDomObservationAt) rec.lastDomObservationAt = payload.lastDomObservationAt;
+      }
+      const dedupeMs =
+        payload.event === DIAG_EVENTS.WAITING_DETECTED
+          ? 5000
+          : payload.event === DIAG_EVENTS.OBSERVER_INITIALIZED
+            ? 5000
+            : 2500;
+      appendDiag(session, payload.event, payload.message, tabId, now, dedupeMs);
+      await writeSessionState(session);
+      return { ok: true };
+    }
+
+    case MESSAGE_TYPES.CLEAR_DIAG_LOG: {
+      const session = await readSessionState();
+      session.diagLog = [];
+      await writeSessionState(session);
+      return { ok: true };
+    }
+
     case MESSAGE_TYPES.REPORT_ERROR: {
       const [{ stats }, session] = await Promise.all([readLocalState(), readSessionState()]);
       const lastError = {
@@ -474,11 +1083,15 @@ async function handleMessage(type, payload, sender) {
       if (tabId !== null) {
         const rec = ensureTabRecord(session, tabId, now);
         rec.state = TAB_STATES.ERROR;
+        rec.lastError = lastError;
         rec.note = payload.message;
         rec.updatedAt = now;
-        await writeSessionState(session);
       }
-      await storageSet(chrome.storage.local, updates);
+      appendDiag(session, DIAG_EVENTS.ERROR, payload.message, tabId, now, 10000);
+      await Promise.all([
+        storageSet(chrome.storage.local, updates),
+        writeSessionState(session)
+      ]);
       return { ok: true };
     }
 
@@ -536,91 +1149,151 @@ async function handleMessage(type, payload, sender) {
   }
 }
 
+// --- Extension & Browser Lifecycle Events (strictly event-driven) ---
+
 chrome.runtime.onInstalled.addListener(() => {
-  withLock(initializeOrMigrate).catch(() => {});
-  ensureKeepAliveAlarm();
+  ensureReconcileAlarm();
+  withLock(initializeOrMigrate)
+    .then(() => discoverAndReconcileTabs('install'))
+    .catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  ensureReconcileAlarm();
   syncBadgeFromStorage();
-  ensureKeepAliveAlarm();
+  discoverAndReconcileTabs('startup').catch(() => {});
 });
-
-const KEEPALIVE_ALARM = 'meet-auto-admit-keepalive';
-const PULSE_INTERVAL_MS = 2500;
-let pulseTimer = null;
-
-function ensureKeepAliveAlarm() {
-  if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
-  try {
-    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
-  } catch {
-    // Ignore alarm registration errors on restricted runtimes.
-  }
-}
-
-function stopBackgroundPulse() {
-  if (pulseTimer !== null) {
-    clearInterval(pulseTimer);
-    pulseTimer = null;
-  }
-}
-
-function startBackgroundPulse() {
-  if (pulseTimer !== null || typeof setInterval !== 'function') return;
-  pulseTimer = setInterval(() => {
-    pingActiveMeetTabs().catch(() => {});
-  }, PULSE_INTERVAL_MS);
-}
-
-async function pingActiveMeetTabs() {
-  const { settings } = await readLocalState();
-  if (!settings.enabled) {
-    stopBackgroundPulse();
-    return;
-  }
-  const session = await readSessionState();
-  const meetTabIds = [];
-  for (const [key, rec] of Object.entries(session.tabsById)) {
-    if (!rec || !rec.isMeetPage) continue;
-    const tabId = Number(key);
-    if (Number.isInteger(tabId) && tabId >= 0) meetTabIds.push(tabId);
-  }
-  if (meetTabIds.length === 0) {
-    stopBackgroundPulse();
-    return;
-  }
-  if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return;
-
-  for (const tabId of meetTabIds) {
-    try {
-      chrome.tabs.sendMessage(tabId, { type: MESSAGE_TYPES.SCAN_NOW, payload: {} }, () => {
-        // Ignore tabs where the content script is not attached or was closed.
-        void (chrome.runtime && chrome.runtime.lastError);
-      });
-    } catch {
-      // Ignore closed tabs.
-    }
-  }
-}
 
 if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm && alarm.name === KEEPALIVE_ALARM) {
-      startBackgroundPulse();
-      pingActiveMeetTabs().catch(() => {});
+    if (alarm && alarm.name === RECONCILE_ALARM) {
+      discoverAndReconcileTabs('alarm').catch(() => {});
     }
   });
 }
 
-ensureKeepAliveAlarm();
-startBackgroundPulse();
-
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && changes.enabled) {
-    updateBadge(changes.enabled.newValue);
+    applyBadge(changes.enabled.newValue);
   }
 });
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!Number.isInteger(tabId) || tabId < 0) return;
+    const info = changeInfo || {};
+    const urlStr = info.url || (tab && tab.url) || '';
+    const now = Date.now();
+
+    if (info.discarded === true) {
+      withLock(async () => {
+        const session = await readSessionState();
+        const key = String(tabId);
+        if (!Object.prototype.hasOwnProperty.call(session.tabsById, key) && !isMeetRoomUrl(urlStr)) {
+          return;
+        }
+        const rec = ensureTabRecord(session, tabId, now);
+        rec.isMeetPage = true;
+        rec.discarded = true;
+        rec.connected = false;
+        rec.observerActive = false;
+        rec.visibilityState = TAB_VISIBILITY_STATES.DISCARDED;
+        rec.note = 'Tab discarded by Chrome';
+        rec.updatedAt = now;
+        appendDiag(session, DIAG_EVENTS.TAB_DISCARDED, 'Meet tab discarded by Chrome', tabId, now, 5000);
+        await writeSessionState(session);
+      }).catch(() => {});
+      return;
+    }
+
+    if (info.discarded === false && isMeetRoomUrl(urlStr)) {
+      withLock(async () => {
+        const session = await readSessionState();
+        const rec = ensureTabRecord(session, tabId, now);
+        rec.discarded = false;
+        rec.updatedAt = now;
+        appendDiag(session, DIAG_EVENTS.TAB_RESUMED, 'Meet tab restored from discard', tabId, now, 5000);
+        await writeSessionState(session);
+      })
+        .then(() => ensureContentScriptReady(tabId, { tab, reason: 'undiscarded' }))
+        .catch(() => {});
+      return;
+    }
+
+    if (typeof info.url === 'string') {
+      if (isMeetRoomUrl(info.url)) {
+        withLock(async () => {
+          const session = await readSessionState();
+          const existed = Object.prototype.hasOwnProperty.call(session.tabsById, String(tabId));
+          const rec = ensureTabRecord(session, tabId, now);
+          rec.isMeetPage = true;
+          rec.updatedAt = now;
+          if (!existed) {
+            appendDiag(session, DIAG_EVENTS.MEET_DETECTED, 'Meet tab detected', tabId, now, 5000);
+          }
+          await writeSessionState(session);
+        })
+          .then(() => ensureContentScriptReady(tabId, { tab, reason: 'url_change' }))
+          .catch(() => {});
+      } else {
+        withLock(async () => {
+          const session = await readSessionState();
+          const key = String(tabId);
+          if (Object.prototype.hasOwnProperty.call(session.tabsById, key)) {
+            delete session.tabsById[key];
+            appendDiag(session, DIAG_EVENTS.TAB_CLOSED, 'Meet tab left meeting room', tabId, now, 3000);
+            await writeSessionState(session);
+            clearTabBadge(tabId);
+          }
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    if (info.status === 'complete' && isMeetRoomUrl(urlStr) && !(tab && tab.discarded)) {
+      ensureContentScriptReady(tabId, { tab, reason: 'load_complete' }).catch(() => {});
+    }
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onActivated) {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    const tabId = activeInfo && activeInfo.tabId;
+    if (!Number.isInteger(tabId) || tabId < 0) return;
+
+    (async () => {
+      const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+      const rec = session.tabsById[String(tabId)];
+      if (rec && rec.isMeetPage) {
+        applyBadge(getEffectiveEnabled(rec, settings), tabId);
+        if (rec.discarded || !rec.connected || !rec.observerActive) {
+          await ensureContentScriptReady(tabId, { reason: 'activated' });
+        }
+        return;
+      }
+
+      const tab = await getTabById(tabId);
+      if (tab && isMeetRoomUrl(tab.url || '')) {
+        await ensureContentScriptReady(tabId, { tab, reason: 'activated' });
+      }
+    })().catch(() => {});
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onReplaced) {
+  chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    withLock(async () => {
+      const session = await readSessionState();
+      const oldKey = String(removedTabId);
+      if (Object.prototype.hasOwnProperty.call(session.tabsById, oldKey)) {
+        delete session.tabsById[oldKey];
+        await writeSessionState(session);
+      }
+    })
+      .then(() => ensureContentScriptReady(addedTabId, { reason: 'replaced' }))
+      .catch(() => {});
+  });
+}
 
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
@@ -629,9 +1302,44 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
       const key = String(tabId);
       if (Object.prototype.hasOwnProperty.call(session.tabsById, key)) {
         delete session.tabsById[key];
+        appendDiag(session, DIAG_EVENTS.TAB_CLOSED, 'Meet tab closed', tabId, Date.now(), 1000);
         await writeSessionState(session);
       }
     }).catch(() => {});
+  });
+}
+
+if (chrome.windows && chrome.windows.onFocusChanged) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    (async () => {
+      const tabs = await queryMeetTabs();
+      const roomTabWindowMap = new Map();
+      for (const tab of tabs) {
+        if (tab && Number.isInteger(tab.id) && isMeetRoomUrl(tab.url || '')) {
+          roomTabWindowMap.set(tab.id, tab.windowId);
+        }
+      }
+      if (roomTabWindowMap.size === 0) return;
+
+      const now = Date.now();
+      await withLock(async () => {
+        const session = await readSessionState();
+        let changed = false;
+        for (const [id, tabWinId] of roomTabWindowMap.entries()) {
+          const rec = session.tabsById[String(id)];
+          if (!rec) continue;
+          const focused = windowId !== WINDOW_ID_NONE && tabWinId === windowId;
+          if (rec.windowFocused !== focused) {
+            rec.windowFocused = focused;
+            rec.updatedAt = now;
+            changed = true;
+          }
+        }
+        if (changed) {
+          await writeSessionState(session);
+        }
+      });
+    })().catch(() => {});
   });
 }
 
@@ -648,8 +1356,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (check.type === MESSAGE_TYPES.RECOVER_TAB) {
+    const task = Number.isInteger(check.payload.tabId)
+      ? ensureContentScriptReady(check.payload.tabId, { force: true, reason: 'manual_recover' })
+      : discoverAndReconcileTabs('manual_recover').then((tabIds) => ({ ok: true, tabIds }));
+
+    task
+      .then((res) => sendResponse(res))
+      .catch((err) => {
+        const friendly = formatFriendlyError(err);
+        sendResponse({ ok: false, error: friendly.message, code: friendly.code });
+      });
+    return true;
+  }
+
   withLock(() => handleMessage(check.type, check.payload, sender))
-    .then((result) => {
+    .then(async (result) => {
+      if (result && Array.isArray(result._syncTargets)) {
+        const targets = result._syncTargets;
+        delete result._syncTargets;
+        // Dispatch tab sync messages outside the storage lock.
+        await Promise.all(targets.map((t) => pushSyncToTab(t.tabId, t.settings, t.rec)));
+      }
       sendResponse(result);
     })
     .catch((err) => {
@@ -659,3 +1387,5 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return true;
 });
+
+ensureReconcileAlarm();

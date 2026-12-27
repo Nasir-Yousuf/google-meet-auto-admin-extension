@@ -324,3 +324,95 @@ test('minimized-tab empty rects still match unless hidden by ancestor style', ()
   assert.equal(bg.length, 1);
   assert.equal(bg[0].button, unPaintedBtn);
 });
+
+test('handles expanded waiting phrases, opacity 0.0, deep hidden ancestors, complementary announcement, and includeFallback', () => {
+  const peopleJoinLabel = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People — 2 people want to join', 'aria-expanded': 'false' }
+  });
+  const peopleRes = matcher.findPeoplePanelButton(makeDocument([peopleJoinLabel]));
+  assert.ok(peopleRes);
+  assert.equal(peopleRes.hasWaitingBadge, true);
+
+  const zeroFloatBtn = makeElement({
+    tag: 'BUTTON',
+    text: 'Admit',
+    style: { opacity: '0.0' }
+  });
+  const dlg = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), zeroFloatBtn]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([dlg]), { allowZeroOpacity: false }).length, 0);
+  assert.equal(matcher.findAdmitActions(makeDocument([dlg]), { allowZeroOpacity: true }).length, 1);
+
+  // Build > 14 nested ancestors with hidden root
+  let deepest = makeElement({ tag: 'BUTTON', text: 'Admit', visible: false });
+  const innerDialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), deepest]
+  });
+  let cur = innerDialog;
+  for (let i = 0; i < 18; i += 1) {
+    const wrap = makeElement({ tag: 'DIV', children: [cur] });
+    cur = wrap;
+  }
+  const rootHidden = makeElement({ tag: 'DIV', style: { display: 'none' }, children: [cur] });
+  assert.equal(matcher.findAdmitActions(makeDocument([rootHidden]), { allowZeroOpacity: true }).length, 0);
+
+  // Announcement inside complementary aside panel
+  const aside = makeElement({
+    tag: 'ASIDE',
+    children: [makeElement({ tag: 'SPAN', text: 'Someone is knocking to join this call' })]
+  });
+  assert.equal(matcher.hasWaitingAnnouncement(makeDocument([aside])), true);
+
+  // includeFallback returns Admit all first, followed by individual Admit buttons
+  const admitAll = makeElement({ tag: 'BUTTON', text: 'Admit all' });
+  const a1 = makeElement({ tag: 'BUTTON', text: 'Admit', attrs: { 'aria-label': 'Admit One' } });
+  const panel = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Waiting to join' }), admitAll, a1]
+  });
+  const defaultRes = matcher.findAdmitActions(makeDocument([panel]));
+  assert.equal(defaultRes.length, 1);
+  assert.equal(defaultRes[0].kind, 'admitAll');
+
+  const fallbackRes = matcher.findAdmitActions(makeDocument([panel]), { includeFallback: true });
+  assert.equal(fallbackRes.length, 2);
+  assert.equal(fallbackRes[0].kind, 'admitAll');
+  assert.equal(fallbackRes[1].kind, 'admit');
+
+  // Ancestor pointer-events:none overlay with inner clickable button must still match
+  const innerBtn = makeElement({ tag: 'BUTTON', text: 'Admit', style: { pointerEvents: 'auto' } });
+  const overlay = makeElement({
+    tag: 'DIV',
+    style: { pointerEvents: 'none' },
+    children: [
+      makeElement({
+        tag: 'DIV',
+        attrs: { role: 'dialog' },
+        style: { pointerEvents: 'auto' },
+        children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), innerBtn]
+      })
+    ]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([overlay])).length, 1);
+
+  // Ancestor aria-hidden="true" must reject even when button has non-empty rects
+  const hiddenWrap = makeElement({
+    tag: 'DIV',
+    attrs: { 'aria-hidden': 'true' },
+    children: [
+      makeElement({
+        tag: 'DIV',
+        attrs: { role: 'dialog' },
+        children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), makeElement({ tag: 'BUTTON', text: 'Admit' })]
+      })
+    ]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([hiddenWrap])).length, 0);
+});

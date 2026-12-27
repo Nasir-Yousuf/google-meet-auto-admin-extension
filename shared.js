@@ -4,6 +4,7 @@
   const ALLOWED_DELAYS = Object.freeze([0, 400, 1000, 2000]);
   const ALLOWED_THEMES = Object.freeze(['system', 'light', 'dark']);
   const MAX_ACTIVITY_ENTRIES = 30;
+  const MAX_DIAG_ENTRIES = 60;
   const MAX_CUSTOM_LABELS = 20;
   const MAX_LABEL_LENGTH = 60;
   const MAX_ACTION_COUNT = 500;
@@ -21,7 +22,14 @@
     RESET_COUNTERS: 'RESET_COUNTERS',
     CLEAR_ACTIVITY: 'CLEAR_ACTIVITY',
     GET_STATE: 'GET_STATE',
-    SCAN_NOW: 'SCAN_NOW'
+    SCAN_NOW: 'SCAN_NOW',
+    REGISTER_TAB: 'REGISTER_TAB',
+    PING_CONTENT: 'PING_CONTENT',
+    SYNC_TAB_STATE: 'SYNC_TAB_STATE',
+    SET_TAB_ENABLED: 'SET_TAB_ENABLED',
+    RECOVER_TAB: 'RECOVER_TAB',
+    REPORT_DIAG: 'REPORT_DIAG',
+    CLEAR_DIAG_LOG: 'CLEAR_DIAG_LOG'
   });
 
   const TAB_STATES = Object.freeze({
@@ -34,6 +42,37 @@
     UI_WARNING: 'ui_warning',
     ERROR: 'error',
     NOT_MEET: 'not_meet'
+  });
+
+  const TAB_VISIBILITY_STATES = Object.freeze({
+    VISIBLE: 'visible',
+    HIDDEN: 'hidden',
+    FROZEN: 'frozen',
+    DISCARDED: 'discarded',
+    UNKNOWN: 'unknown'
+  });
+
+  const DIAG_EVENTS = Object.freeze({
+    MEET_DETECTED: 'meet_detected',
+    CONTENT_CONNECTED: 'content_connected',
+    CONTENT_INJECTED: 'content_injected',
+    OBSERVER_INITIALIZED: 'observer_initialized',
+    OBSERVER_REATTACHED: 'observer_reattached',
+    WAITING_DETECTED: 'waiting_detected',
+    ACTION_PERFORMED: 'action_performed',
+    ACTION_CONFIRMED: 'action_confirmed',
+    ACTION_STILL_VISIBLE: 'action_still_visible',
+    VIEW_ALL_OPENED: 'view_all_opened',
+    TAB_ENABLED: 'tab_enabled',
+    TAB_PAUSED: 'tab_paused',
+    TAB_HIDDEN: 'tab_hidden',
+    TAB_VISIBLE: 'tab_visible',
+    TAB_FROZEN: 'tab_frozen',
+    TAB_RESUMED: 'tab_resumed',
+    TAB_DISCARDED: 'tab_discarded',
+    TAB_RECOVERED: 'tab_recovered',
+    TAB_CLOSED: 'tab_closed',
+    ERROR: 'error'
   });
 
   const ACTIVITY_TYPES = Object.freeze({
@@ -50,6 +89,8 @@
   });
 
   const VALID_TAB_STATES = new Set(Object.values(TAB_STATES));
+  const VALID_VISIBILITY_STATES = new Set(Object.values(TAB_VISIBILITY_STATES));
+  const VALID_DIAG_EVENTS = new Set(Object.values(DIAG_EVENTS));
   const VALID_ACTIVITY_TYPES = new Set(Object.values(ACTIVITY_TYPES));
   const VALID_ACTION_KINDS = new Set(['admit', 'admitAll']);
   const VALID_RESET_SCOPES = new Set(['total', 'session', 'all']);
@@ -101,7 +142,8 @@
     sessionActions: 0,
     sessionConfirmed: 0,
     tabsById: Object.freeze({}),
-    pendingActions: Object.freeze({})
+    pendingActions: Object.freeze({}),
+    diagLog: Object.freeze([])
   });
 
   function normalizeText(value) {
@@ -117,6 +159,11 @@
 
   function isAsciiOnly(str) {
     return /^[\x00-\x7F]+$/.test(str);
+  }
+
+  function sanitizeTimestamp(value) {
+    const num = Number(value);
+    return Number.isFinite(num) && num > 0 ? Math.floor(num) : null;
   }
 
   function normalizeLabelList(list, warningsOut) {
@@ -172,7 +219,6 @@
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SETTINGS.delayMs;
     if (ALLOWED_DELAYS.includes(parsed)) return parsed;
-    // Clamp non-preset numeric values cleanly to safe range
     return Math.min(Math.round(parsed), 10000);
   }
 
@@ -255,8 +301,7 @@
       : null;
     if (!type) return null;
 
-    const timestamp = Number(raw.timestamp);
-    const safeTimestamp = Number.isFinite(timestamp) && timestamp > 0 ? Math.floor(timestamp) : Date.now();
+    const safeTimestamp = sanitizeTimestamp(raw.timestamp) || Date.now();
     const count = sanitizeNonNegativeInt(raw.count, 0);
     const id = typeof raw.id === 'string' && ACTION_ID_RE.test(raw.id)
       ? raw.id
@@ -283,15 +328,45 @@
     return entry;
   }
 
+  function sanitizeDiagEntry(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const event = typeof raw.event === 'string' && VALID_DIAG_EVENTS.has(raw.event)
+      ? raw.event
+      : null;
+    if (!event) return null;
+
+    const safeTimestamp = sanitizeTimestamp(raw.timestamp) || Date.now();
+    const message = clampString(raw.message || '', MAX_MESSAGE_LENGTH);
+    if (!message) return null;
+
+    const id = typeof raw.id === 'string' && ACTION_ID_RE.test(raw.id)
+      ? raw.id
+      : `dg_${safeTimestamp.toString(36)}`;
+
+    // Privacy-safe whitelist: never store participant names, emails, or URLs.
+    const entry = {
+      id,
+      event,
+      message,
+      timestamp: safeTimestamp
+    };
+
+    if (Number.isInteger(raw.tabId) && raw.tabId >= 0) {
+      entry.tabId = raw.tabId;
+    }
+
+    return entry;
+  }
+
   function sanitizeLastError(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const message = clampString(raw.message || '', MAX_MESSAGE_LENGTH);
     if (!message) return null;
-    const timestamp = Number(raw.timestamp);
+    const timestamp = sanitizeTimestamp(raw.timestamp) || Date.now();
     return {
       code: clampString(raw.code || 'unknown', 40),
       message,
-      timestamp: Number.isFinite(timestamp) && timestamp > 0 ? Math.floor(timestamp) : Date.now()
+      timestamp
     };
   }
 
@@ -324,6 +399,43 @@
     };
   }
 
+  function sanitizeTabRecord(tabId, item) {
+    const src = item && typeof item === 'object' ? item : {};
+    const sessionActions = sanitizeNonNegativeInt(src.sessionActions, 0);
+    const sessionConfirmed = Math.min(
+      sanitizeNonNegativeInt(src.sessionConfirmed, 0),
+      sessionActions
+    );
+    const safeTabId = Number.isInteger(tabId) && tabId >= 0
+      ? tabId
+      : Number.isInteger(src.tabId) && src.tabId >= 0
+        ? src.tabId
+        : null;
+
+    return {
+      tabId: safeTabId,
+      enabled: typeof src.enabled === 'boolean' ? src.enabled : null,
+      state: VALID_TAB_STATES.has(src.state) ? src.state : TAB_STATES.IDLE,
+      isMeetPage: Boolean(src.isMeetPage),
+      connected: Boolean(src.connected),
+      observerActive: Boolean(src.observerActive),
+      visibilityState: VALID_VISIBILITY_STATES.has(src.visibilityState)
+        ? src.visibilityState
+        : TAB_VISIBILITY_STATES.UNKNOWN,
+      windowFocused: typeof src.windowFocused === 'boolean' ? src.windowFocused : null,
+      discarded: Boolean(src.discarded),
+      sessionActions,
+      sessionConfirmed,
+      lastDomObservationAt: sanitizeTimestamp(src.lastDomObservationAt),
+      lastActionAt: sanitizeTimestamp(src.lastActionAt),
+      lastActionKind: VALID_ACTION_KINDS.has(src.lastActionKind) ? src.lastActionKind : null,
+      lastHeartbeatAt: sanitizeTimestamp(src.lastHeartbeatAt),
+      lastError: sanitizeLastError(src.lastError),
+      note: clampString(src.note || '', MAX_MESSAGE_LENGTH),
+      updatedAt: sanitizeTimestamp(src.updatedAt) || Date.now()
+    };
+  }
+
   function sanitizeSessionState(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const sessionActions = sanitizeNonNegativeInt(src.sessionActions, 0);
@@ -339,14 +451,7 @@
         const key = keys[i];
         const item = src.tabsById[key];
         if (!/^\d+$/.test(key) || !item || typeof item !== 'object') continue;
-        tabsById[key] = {
-          state: VALID_TAB_STATES.has(item.state) ? item.state : TAB_STATES.IDLE,
-          isMeetPage: Boolean(item.isMeetPage),
-          sessionActions: sanitizeNonNegativeInt(item.sessionActions, 0),
-          sessionConfirmed: sanitizeNonNegativeInt(item.sessionConfirmed, 0),
-          note: clampString(item.note || '', MAX_MESSAGE_LENGTH),
-          updatedAt: Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : Date.now()
-        };
+        tabsById[key] = sanitizeTabRecord(Number(key), item);
       }
     }
 
@@ -365,16 +470,24 @@
               ? val.status
               : 'action_performed',
           tabId: Number.isInteger(val.tabId) && val.tabId >= 0 ? val.tabId : null,
-          timestamp: Number.isFinite(Number(val.timestamp)) ? Number(val.timestamp) : Date.now()
+          timestamp: sanitizeTimestamp(val.timestamp) || Date.now()
         };
       }
+    }
+
+    const rawDiag = Array.isArray(src.diagLog) ? src.diagLog : [];
+    const diagLog = [];
+    for (let i = 0; i < rawDiag.length && diagLog.length < MAX_DIAG_ENTRIES; i += 1) {
+      const entry = sanitizeDiagEntry(rawDiag[i]);
+      if (entry) diagLog.push(entry);
     }
 
     return {
       sessionActions,
       sessionConfirmed,
       tabsById,
-      pendingActions
+      pendingActions,
+      diagLog
     };
   }
 
@@ -408,7 +521,7 @@
     if (lower.includes('receiving end does not exist')) {
       return {
         code: 'background_unavailable',
-        message: 'Background worker is waking up. Please retry in a moment.'
+        message: 'Content script or background worker is reconnecting.'
       };
     }
     if (lower.includes('ui_warning') || lower.includes('meet interface')) {
@@ -437,7 +550,9 @@
     switch (type) {
       case MESSAGE_TYPES.GET_STATE:
       case MESSAGE_TYPES.CLEAR_ACTIVITY:
+      case MESSAGE_TYPES.CLEAR_DIAG_LOG:
       case MESSAGE_TYPES.SCAN_NOW:
+      case MESSAGE_TYPES.PING_CONTENT:
         return { ok: true, type, payload: {} };
 
       case MESSAGE_TYPES.RESET_COUNTERS: {
@@ -448,6 +563,78 @@
       case MESSAGE_TYPES.UPDATE_SETTINGS: {
         const patch = sanitizeSettingsPatch(p);
         return { ok: true, type, payload: patch };
+      }
+
+      case MESSAGE_TYPES.SET_TAB_ENABLED: {
+        if (!Number.isInteger(p.tabId) || p.tabId < 0) {
+          return { ok: false, error: 'Invalid tabId.' };
+        }
+        if (typeof p.enabled !== 'boolean') {
+          return { ok: false, error: 'Invalid enabled flag.' };
+        }
+        return { ok: true, type, payload: { tabId: p.tabId, enabled: p.enabled } };
+      }
+
+      case MESSAGE_TYPES.RECOVER_TAB: {
+        if (p.tabId !== undefined && p.tabId !== null) {
+          if (!Number.isInteger(p.tabId) || p.tabId < 0) {
+            return { ok: false, error: 'Invalid tabId.' };
+          }
+          return { ok: true, type, payload: { tabId: p.tabId } };
+        }
+        return { ok: true, type, payload: {} };
+      }
+
+      case MESSAGE_TYPES.REGISTER_TAB: {
+        const out = {
+          isMeetPage: Boolean(p.isMeetPage),
+          observerActive: Boolean(p.observerActive),
+          visibilityState: VALID_VISIBILITY_STATES.has(p.visibilityState)
+            ? p.visibilityState
+            : TAB_VISIBILITY_STATES.UNKNOWN,
+          reason: clampString(p.reason || 'boot', 32)
+        };
+        if (typeof p.windowFocused === 'boolean') out.windowFocused = p.windowFocused;
+        const lastObs = sanitizeTimestamp(p.lastDomObservationAt);
+        if (lastObs !== null) out.lastDomObservationAt = lastObs;
+        const lastAct = sanitizeTimestamp(p.lastActionAt);
+        if (lastAct !== null) out.lastActionAt = lastAct;
+        if (VALID_ACTION_KINDS.has(p.lastActionKind)) out.lastActionKind = p.lastActionKind;
+        return { ok: true, type, payload: out };
+      }
+
+      case MESSAGE_TYPES.SYNC_TAB_STATE: {
+        const out = {};
+        if (Number.isInteger(p.tabId) && p.tabId >= 0) out.tabId = p.tabId;
+        if (typeof p.enabled === 'boolean') out.enabled = p.enabled;
+        if (typeof p.windowFocused === 'boolean') out.windowFocused = p.windowFocused;
+        if (p.settings && typeof p.settings === 'object') {
+          out.settings = sanitizeSettings(p.settings);
+        }
+        return { ok: true, type, payload: out };
+      }
+
+      case MESSAGE_TYPES.REPORT_DIAG: {
+        if (typeof p.event !== 'string' || !VALID_DIAG_EVENTS.has(p.event)) {
+          return { ok: false, error: 'Invalid diagnostic event.' };
+        }
+        const messageText = clampString(p.message || '', MAX_MESSAGE_LENGTH);
+        if (!messageText) {
+          return { ok: false, error: 'Diagnostic message required.' };
+        }
+        const out = {
+          event: p.event,
+          message: messageText
+        };
+        if (VALID_VISIBILITY_STATES.has(p.visibilityState)) {
+          out.visibilityState = p.visibilityState;
+        }
+        if (typeof p.observerActive === 'boolean') {
+          out.observerActive = p.observerActive;
+        }
+        const lastObs = sanitizeTimestamp(p.lastDomObservationAt);
+        if (lastObs !== null) out.lastDomObservationAt = lastObs;
+        return { ok: true, type, payload: out };
       }
 
       case MESSAGE_TYPES.REPORT_ACTION: {
@@ -487,16 +674,20 @@
       case MESSAGE_TYPES.REPORT_TAB_STATUS: {
         const state = VALID_TAB_STATES.has(p.state) ? p.state : null;
         if (!state) return { ok: false, error: 'Invalid tab state.' };
-        return {
-          ok: true,
-          type,
-          payload: {
-            state,
-            isMeetPage: Boolean(p.isMeetPage),
-            note: clampString(p.note || '', MAX_MESSAGE_LENGTH),
-            logEvent: Boolean(p.logEvent)
-          }
+        const out = {
+          state,
+          isMeetPage: Boolean(p.isMeetPage),
+          note: clampString(p.note || '', MAX_MESSAGE_LENGTH),
+          logEvent: Boolean(p.logEvent)
         };
+        if (typeof p.observerActive === 'boolean') out.observerActive = p.observerActive;
+        if (VALID_VISIBILITY_STATES.has(p.visibilityState)) {
+          out.visibilityState = p.visibilityState;
+        }
+        if (typeof p.windowFocused === 'boolean') out.windowFocused = p.windowFocused;
+        const lastObs = sanitizeTimestamp(p.lastDomObservationAt);
+        if (lastObs !== null) out.lastDomObservationAt = lastObs;
+        return { ok: true, type, payload: out };
       }
 
       case MESSAGE_TYPES.REPORT_ERROR: {
@@ -526,6 +717,16 @@
     return true;
   }
 
+  function isMeetRoomUrl(urlStr) {
+    if (typeof urlStr !== 'string' || !urlStr) return false;
+    try {
+      const parsed = new URL(urlStr);
+      return parsed.hostname === 'meet.google.com' && isMeetingPath(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+
   function formatActionMessage(kind, count) {
     const safeCount = Math.max(1, sanitizeNonNegativeInt(count, 1));
     if (kind === 'admitAll') {
@@ -536,6 +737,16 @@
     return safeCount > 1
       ? `Admit action performed (${safeCount} participants)`
       : 'Admit action performed (1 participant)';
+  }
+
+  function formatClockTime(timestamp) {
+    const safe = sanitizeTimestamp(timestamp);
+    if (!safe) return 'Never';
+    const d = new Date(safe);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
   }
 
   function countCustomLabels(customLabels) {
@@ -559,10 +770,13 @@
     ALLOWED_DELAYS,
     ALLOWED_THEMES,
     MAX_ACTIVITY_ENTRIES,
+    MAX_DIAG_ENTRIES,
     MAX_CUSTOM_LABELS,
     MAX_LABEL_LENGTH,
     MESSAGE_TYPES,
     TAB_STATES,
+    TAB_VISIBILITY_STATES,
+    DIAG_EVENTS,
     ACTIVITY_TYPES,
     DEFAULT_CUSTOM_LABELS,
     DEFAULT_SETTINGS,
@@ -580,13 +794,17 @@
     sanitizeSettings,
     sanitizeSettingsPatch,
     sanitizeActivityEntry,
+    sanitizeDiagEntry,
     sanitizeLastError,
     sanitizeStats,
+    sanitizeTabRecord,
     sanitizeSessionState,
     formatFriendlyError,
     validateMessagePayload,
     isMeetingPath,
+    isMeetRoomUrl,
     formatActionMessage,
+    formatClockTime,
     countCustomLabels,
     createActionId
   };
