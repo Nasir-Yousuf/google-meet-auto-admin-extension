@@ -535,11 +535,55 @@ async function handleMessage(type, payload, sender) {
 
 chrome.runtime.onInstalled.addListener(() => {
   withLock(initializeOrMigrate).catch(() => {});
+  ensureKeepAliveAlarm();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   syncBadgeFromStorage();
+  ensureKeepAliveAlarm();
 });
+
+const KEEPALIVE_ALARM = 'meet-auto-admit-keepalive';
+
+function ensureKeepAliveAlarm() {
+  if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
+  try {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch {
+    // Ignore alarm registration errors on restricted runtimes.
+  }
+}
+
+async function pingActiveMeetTabs() {
+  const { settings } = await readLocalState();
+  if (!settings.enabled) return;
+  const session = await readSessionState();
+  if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return;
+
+  for (const [key, rec] of Object.entries(session.tabsById)) {
+    if (!rec || !rec.isMeetPage) continue;
+    const tabId = Number(key);
+    if (!Number.isInteger(tabId) || tabId < 0) continue;
+    try {
+      chrome.tabs.sendMessage(tabId, { type: MESSAGE_TYPES.SCAN_NOW, payload: {} }, () => {
+        // Ignore tabs where the content script is not attached or was closed.
+        void (chrome.runtime && chrome.runtime.lastError);
+      });
+    } catch {
+      // Ignore closed tabs.
+    }
+  }
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === KEEPALIVE_ALARM) {
+      pingActiveMeetTabs().catch(() => {});
+    }
+  });
+}
+
+ensureKeepAliveAlarm();
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && changes.enabled) {

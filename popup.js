@@ -63,6 +63,7 @@
 
   const delaySelect = document.getElementById('delaySelect');
   const viewAllToggle = document.getElementById('viewAllToggle');
+  const keepPanelToggle = document.getElementById('keepPanelToggle');
   const toastToggle = document.getElementById('toastToggle');
   const themeButtons = Array.from(document.querySelectorAll('[data-theme-choice]'));
   const openLabelsBtn = document.getElementById('openLabelsBtn');
@@ -424,6 +425,7 @@
       delaySelect.value = '400';
     }
     viewAllToggle.checked = settings.autoOpenViewAll;
+    keepPanelToggle.checked = settings.keepPeoplePanelOpen;
     toastToggle.checked = settings.showToast;
 
     const customCount = countCustomLabels(settings.customLabels);
@@ -580,6 +582,10 @@
 
   viewAllToggle.addEventListener('change', () => {
     updateSettings({ autoOpenViewAll: viewAllToggle.checked });
+  });
+
+  keepPanelToggle.addEventListener('change', () => {
+    updateSettings({ keepPeoplePanelOpen: keepPanelToggle.checked });
   });
 
   toastToggle.addEventListener('change', () => {

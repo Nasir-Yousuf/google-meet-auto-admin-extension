@@ -19,6 +19,8 @@
 
   const CLICK_COOLDOWN_MS = 3000;
   const VIEW_ALL_COOLDOWN_MS = 6000;
+  const PEOPLE_PANEL_COOLDOWN_MS = 8000;
+  const KEEP_OPEN_COOLDOWN_MS = 10000;
   const SCAN_THROTTLE_MS = 150;
   const FALLBACK_POLL_MS = 1500;
   const CONFIRM_DELAY_MS = 1200;
@@ -32,8 +34,10 @@
   let contextInvalidated = false;
 
   const lastClickedAt = new WeakMap();
+  let lastPeopleClickAt = 0;
   let activeAction = null; // { id, kind, button, count, container, phase }
   let scanTimer = null;
+  let microScanQueued = false;
   let actionTimer = null;
   let confirmTimer = null;
   let uiWarningTimer = null;
@@ -45,6 +49,10 @@
   let toastIconEl = null;
   let toastTextEl = null;
   let toastHideTimer = null;
+
+  function isTabHidden() {
+    return typeof document !== 'undefined' && document.hidden === true;
+  }
 
   function resolveEffectiveTheme() {
     if (settings.theme === 'light' || settings.theme === 'dark') {
@@ -164,7 +172,7 @@
       toastHost.style.opacity = '1';
       toastHost.style.transform = 'translateY(0)';
     };
-    if (typeof requestAnimationFrame === 'function') {
+    if (typeof requestAnimationFrame === 'function' && !isTabHidden()) {
       requestAnimationFrame(reveal);
     } else {
       reveal();
@@ -238,6 +246,7 @@
 
   function cancelPendingWork() {
     scanTimer = clearTimer(scanTimer);
+    microScanQueued = false;
     actionTimer = clearTimer(actionTimer);
     confirmTimer = clearTimer(confirmTimer);
     uiWarningTimer = clearTimer(uiWarningTimer);
@@ -290,16 +299,69 @@
     uiWarningTimer = clearTimer(uiWarningTimer);
   }
 
+  function tryOpenPeoplePanel(reason, cooldownMs) {
+    const now = Date.now();
+    if (now - lastPeopleClickAt < cooldownMs) return false;
+
+    const people = matcher.findPeoplePanelButton(document, {
+      window,
+      allowZeroOpacity: isTabHidden()
+    });
+    if (!people || people.isExpanded) return false;
+
+    if (reason === 'waiting' && !people.hasWaitingBadge) {
+      // Only open for 'waiting' if there is a waiting badge OR a live join announcement.
+      if (!matcher.hasWaitingAnnouncement(document, { window })) {
+        return false;
+      }
+    }
+
+    lastPeopleClickAt = now;
+    try {
+      people.button.click();
+    } catch (err) {
+      const friendly = formatFriendlyError(err);
+      safeSendMessage(MESSAGE_TYPES.REPORT_ERROR, {
+        code: 'people_panel_click_failed',
+        message: friendly.message
+      });
+      return false;
+    }
+
+    if (reason === 'waiting') {
+      safeSendMessage(MESSAGE_TYPES.REPORT_VIEW_ALL, {});
+      showToast('Opening waiting list', 'info');
+    }
+    scheduleScanImmediate();
+    return true;
+  }
+
+  function scheduleScanImmediate() {
+    if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) return;
+    if (activeAction || microScanQueued) return;
+    microScanQueued = true;
+    const run = () => {
+      microScanQueued = false;
+      scanAndQueue();
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(run);
+    } else {
+      Promise.resolve().then(run);
+    }
+  }
+
   function verifyConfirmation(action) {
     confirmTimer = null;
     if (contextInvalidated || !activeAction || activeAction.id !== action.id) return;
 
     const labels = matcher.buildLabelSets(settings.customLabels);
     const btn = action.button;
+    const allowZeroOpacity = isTabHidden();
     const stillMountedAndEnabled =
       btn &&
       btn.isConnected !== false &&
-      matcher.isVisibleElement(btn, window) &&
+      matcher.isVisibleElement(btn, window, { allowZeroOpacity }) &&
       matcher.classifyButton(btn, labels, {
         document,
         autoOpenViewAll: settings.autoOpenViewAll
@@ -341,7 +403,7 @@
     }
 
     const labels = matcher.buildLabelSets(settings.customLabels);
-    if (!matcher.isVisibleElement(action.button, window)) {
+    if (!matcher.isVisibleElement(action.button, window, { allowZeroOpacity: isTabHidden() })) {
       activeAction = null;
       scheduleScan();
       return;
@@ -376,7 +438,11 @@
       safeSendMessage(MESSAGE_TYPES.REPORT_VIEW_ALL, {});
       showToast('Opening waiting list', 'info');
       activeAction = null;
-      setTimeout(scheduleScan, 350);
+      if (isTabHidden()) {
+        scheduleScanImmediate();
+      } else {
+        setTimeout(scheduleScan, 350);
+      }
       return;
     }
 
@@ -406,10 +472,12 @@
     }
     if (activeAction) return;
 
+    const hidden = isTabHidden();
     const actions = matcher.findAdmitActions(document, {
       window,
       customLabels: settings.customLabels,
-      autoOpenViewAll: settings.autoOpenViewAll
+      autoOpenViewAll: settings.autoOpenViewAll,
+      allowZeroOpacity: hidden
     });
 
     const next = pickNextAction(actions);
@@ -424,7 +492,13 @@
         phase: 'queued'
       };
 
-      const delay = next.kind === 'viewAll' ? Math.min(settings.delayMs, 300) : settings.delayMs;
+      // Bypass Chrome background-tab timer throttling when the host is in another tab/window.
+      const delay = hidden
+        ? 0
+        : next.kind === 'viewAll'
+          ? Math.min(settings.delayMs, 300)
+          : settings.delayMs;
+
       if (delay === 0) {
         executeActiveAction();
       } else {
@@ -438,7 +512,17 @@
       return;
     }
 
-    if (matcher.detectUnrecognizedJoinPrompt(document, { window })) {
+    // No Admit / Admit all / View all button visible yet.
+    // Auto-open the People panel if someone is waiting or the user enabled Keep People panel open.
+    if (settings.autoOpenViewAll && tryOpenPeoplePanel('waiting', PEOPLE_PANEL_COOLDOWN_MS)) {
+      return;
+    }
+
+    if (settings.keepPeoplePanelOpen && tryOpenPeoplePanel('keep_open', KEEP_OPEN_COOLDOWN_MS)) {
+      return;
+    }
+
+    if (matcher.hasWaitingAnnouncement(document, { window })) {
       if (uiWarningTimer === null && lastReportedState !== TAB_STATES.UI_WARNING) {
         uiWarningTimer = setTimeout(() => {
           uiWarningTimer = null;
@@ -446,9 +530,10 @@
           const retry = matcher.findAdmitActions(document, {
             window,
             customLabels: settings.customLabels,
-            autoOpenViewAll: settings.autoOpenViewAll
+            autoOpenViewAll: settings.autoOpenViewAll,
+            allowZeroOpacity: isTabHidden()
           });
-          if (retry.length === 0 && matcher.detectUnrecognizedJoinPrompt(document, { window })) {
+          if (retry.length === 0 && matcher.hasWaitingAnnouncement(document, { window })) {
             reportTabStatus(
               TAB_STATES.UI_WARNING,
               'Join prompt detected, but the admission button could not be identified.',
@@ -467,7 +552,14 @@
 
   function scheduleScan() {
     if (contextInvalidated || !settings.enabled || !isMeetingPath(location.pathname)) return;
-    if (activeAction || scanTimer !== null) return;
+    if (activeAction) return;
+
+    if (isTabHidden()) {
+      scheduleScanImmediate();
+      return;
+    }
+
+    if (scanTimer !== null) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;
       scanAndQueue();
@@ -480,13 +572,17 @@
       lastPath = location.pathname;
       lastReportedState = null;
       lastReportedNote = '';
+      lastPeopleClickAt = 0;
       syncAutomationState();
     }
   }
 
   function isOwnUiMutation(mutation) {
     if (!toastHost) return false;
-    return mutation.target === toastHost || (typeof toastHost.contains === 'function' && toastHost.contains(mutation.target));
+    return (
+      mutation.target === toastHost ||
+      (typeof toastHost.contains === 'function' && toastHost.contains(mutation.target))
+    );
   }
 
   function startWatching() {
@@ -497,7 +593,11 @@
       for (let i = 0; i < mutations.length; i += 1) {
         const m = mutations[i];
         if (isOwnUiMutation(m)) continue;
-        if (m.addedNodes && m.addedNodes.length > 0) {
+        if (
+          (m.addedNodes && m.addedNodes.length > 0) ||
+          m.type === 'attributes' ||
+          m.type === 'characterData'
+        ) {
           scheduleScan();
           break;
         }
@@ -506,11 +606,20 @@
 
     observer.observe(document.body, {
       childList: true,
-      subtree: true
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'aria-expanded', 'data-badge', 'data-tooltip']
     });
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('popstate', checkRouteChange);
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (settings.enabled && isMeetingPath(location.pathname)) {
+          scheduleScanImmediate();
+        }
+      });
     }
 
     pollInterval = setInterval(() => {
@@ -523,6 +632,19 @@
         scheduleScan();
       }
     }, FALLBACK_POLL_MS);
+  }
+
+  if (chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (!sender || sender.id !== chrome.runtime.id) return false;
+      if (message && message.type === MESSAGE_TYPES.SCAN_NOW) {
+        if (settings.enabled && isMeetingPath(location.pathname)) {
+          scanAndQueue();
+        }
+        sendResponse({ ok: true });
+      }
+      return false;
+    });
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {

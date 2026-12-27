@@ -103,6 +103,7 @@ function createContentEnv({ pathname = '/abc-defg-hij', initialLocal = {}, doc =
     setInterval: fakeSetInterval,
     clearInterval: fakeClearInterval,
     requestAnimationFrame: (fn) => fn(),
+    queueMicrotask,
     MutationObserver: FakeMutationObserver,
     document: doc,
     window: fakeWindow,
@@ -266,4 +267,78 @@ test('shuts down gracefully on "Extension context invalidated" error', async () 
 
   env.advanceTimers(200);
   assert.equal(env.observers[0].disconnected, true);
+});
+
+test('auto-opens collapsed People panel and clicks Admit immediately in background tab (document.hidden)', async () => {
+  const doc = makeDocument();
+  doc.hidden = true;
+  doc.addEventListener = () => {};
+
+  let peopleClicked = 0;
+  let admitBtn = null;
+  const peopleBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People (1 waiting)', 'aria-expanded': 'false' },
+    onClick: () => {
+      peopleClicked += 1;
+      peopleBtn.setAttribute('aria-expanded', 'true');
+      admitBtn = makeElement({
+        tag: 'BUTTON',
+        text: 'Admit',
+        style: { opacity: '0' }, // frozen fade-in in hidden tab
+        onClick: () => admitBtn.remove()
+      });
+      const panel = makeElement({
+        tag: 'DIV',
+        attrs: { role: 'complementary', 'aria-label': 'People' },
+        children: [makeElement({ tag: 'SPAN', text: 'Waiting to join' }), admitBtn]
+      });
+      doc.body.appendChild(panel);
+    }
+  });
+  doc.body.appendChild(peopleBtn);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 2000, showToast: false, autoOpenViewAll: true },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Trigger observer while tab is hidden -> uses queueMicrotask & 0ms delay (no setTimeout wait!)
+  env.observers[0].trigger([peopleBtn]);
+  await flushMicrotasks();
+
+  assert.equal(peopleClicked, 1);
+  assert.ok(admitBtn);
+  assert.equal(admitBtn.clickCount, 1);
+});
+
+test('keepPeoplePanelOpen opens a collapsed People button even with no waiting badge', async () => {
+  const doc = makeDocument();
+  doc.addEventListener = () => {};
+  const peopleBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    onClick: () => peopleBtn.setAttribute('aria-expanded', 'true')
+  });
+  doc.body.appendChild(peopleBtn);
+
+  const env = createContentEnv({
+    initialLocal: {
+      enabled: true,
+      delayMs: 400,
+      showToast: false,
+      autoOpenViewAll: true,
+      keepPeoplePanelOpen: true
+    },
+    doc
+  });
+  await flushMicrotasks();
+
+  env.advanceTimers(300);
+  assert.equal(peopleBtn.clickCount, 1);
+
+  // Subsequent polls must NOT click it again now that aria-expanded="true"
+  env.advanceTimers(15000);
+  assert.equal(peopleBtn.clickCount, 1);
 });

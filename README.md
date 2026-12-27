@@ -9,7 +9,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/Manifest-V3-4F46E5?style=flat-square" alt="Manifest V3" />
-    <img src="https://img.shields.io/badge/Version-1.1.0-16A34A?style=flat-square" alt="Version 1.1.0" />
+    <img src="https://img.shields.io/badge/Version-1.2.0-16A34A?style=flat-square" alt="Version 1.2.0" />
     <img src="https://img.shields.io/badge/Chrome-102%2B-4285F4?style=flat-square" alt="Chrome 102+" />
     <img src="https://img.shields.io/badge/Dependencies-0-64748B?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/Privacy-Local%20Only-15803D?style=flat-square" alt="Local Only" />
@@ -49,7 +49,9 @@ When teaching online classes on Google Meet, late-arriving students often have t
 
 ## Features
 
-- **Automatic admission** — detects and clicks **Admit all**, individual **Admit**, and contextual **View all** prompts.
+- **Automatic admission** — detects and clicks **Admit all**, individual **Admit**, and contextual **View all** / **Show all** prompts.
+- **Background & screen-sharing support** — bypasses Chrome background-tab timer throttling via `queueMicrotask` + immediate clicks when `document.hidden` is true, relaxes frozen `opacity: 0` fade-in checks in hidden tabs, observes `aria-label`/`data-badge` changes on the **People** button, and auto-opens the collapsed **People** panel when someone knocks.
+- **Keep People panel open** — optional toggle that keeps Google Meet's **People** drawer open so waiting students are always rendered immediately even when you are working in another window or presenting.
 - **Conservative matching engine** — verifies buttons belong to the participant admission interface, supports `aria-label`, `aria-labelledby`, `title`, `data-tooltip`, Material Icons / `google-symbols` ligature stripping, and rejects disabled, hidden, chat, or unrelated buttons.
 - **Serialized action runner** — processes one admission action at a time with configurable delays, cooldowns, and immediate timer cancellation when paused.
 - **Honest status tracking** — tracks **Actions performed** (clicks executed) separately from **Confirmed** (join prompt cleared from the DOM after clicking).
@@ -117,7 +119,8 @@ flowchart LR
 |---|---|---|
 | **Auto-Admit** | `ON` | Enables or immediately pauses all scanning and cancels queued clicks. |
 | **Admission delay** | `Fast (0.4 s)` | Wait time before clicking (`0 ms`, `0.4 s`, `1 s`, `2 s`). |
-| **Auto-open waiting list** | `ON` | Clicks collapsed **View all** prompts inside join notifications. |
+| **Auto-open waiting list** | `ON` | Opens collapsed **View all** / **Show all** prompts and clicks the collapsed **People** button when a waiting badge or live join announcement appears. |
+| **Keep People panel open** | `OFF` | Keeps Google Meet's **People** drawer open while hosting (recommended when presenting or working in another window). |
 | **Toast notifications** | `ON` | Displays a subtle, privacy-safe corner toast inside Meet on admission actions. |
 | **Appearance** | `Auto` | Follows OS preference (`Auto`), or pins `Light` / `Dark` theme. |
 | **Custom language labels** | Default (English) | Extra comma-separated labels for **Admit**, **Admit all**, and **View all**. |
@@ -133,6 +136,7 @@ Meet Auto Admit requests only the minimum permissions required:
 |---|---|
 | `storage` | Persists settings, totals, and privacy-safe activity logs locally (`chrome.storage.local`) and tracks current-session state (`chrome.storage.session`). |
 | `activeTab` | Displays whether the tab you opened the popup on is a Google Meet room. |
+| `alarms` | Sends a lightweight periodic wake-up ping (`SCAN_NOW`) to active Meet tabs if Chrome throttles background timers. |
 | `https://meet.google.com/*` | Content script host match so automation only runs on Google Meet. |
 
 **Privacy guarantees:**
@@ -162,6 +166,7 @@ What the **28 automated tests** cover:
 
 ## Troubleshooting
 
+- **Not triggering while in another window / screen sharing:** Turn on **Keep People panel open** in Quick Settings, pin the Google Meet tab, and add `meet.google.com` to **Always keep these sites active** under `chrome://settings/performance`. Note that extensions run per Chrome profile — install it in the profile hosting the Meet call.
 - **Extension does not click Admit:** Confirm you are the meeting host/co-host, the badge is green **`ON`**, and the popup says **`In Google Meet`**. Refresh the Meet tab after reloading the extension.
 - **“Check UI” status warning:** A join prompt appeared without a recognized button. If Meet is set to a non-English language, add matching button text under **Settings → Custom language labels**.
 - **“Extension was updated” message:** Reload the open Google Meet tab so the fresh content script connects to the service worker.

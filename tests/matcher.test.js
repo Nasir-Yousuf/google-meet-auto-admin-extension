@@ -248,3 +248,57 @@ test('detectUnrecognizedJoinPrompt spots join text without recognized buttons', 
   });
   assert.equal(matcher.detectUnrecognizedJoinPrompt(makeDocument([unrelated])), false);
 });
+
+test('findPeoplePanelButton detects collapsed People button, waiting badge, and ignores expanded/unrelated', () => {
+  const peopleClosed = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People (2 waiting)', 'aria-expanded': 'false' }
+  });
+  const chatBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'Chat with everyone', 'aria-expanded': 'false' }
+  });
+  const res1 = matcher.findPeoplePanelButton(makeDocument([chatBtn, peopleClosed]));
+  assert.ok(res1);
+  assert.equal(res1.button, peopleClosed);
+  assert.equal(res1.isExpanded, false);
+  assert.equal(res1.hasWaitingBadge, true);
+
+  const peopleOpen = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'Show everyone', 'aria-expanded': 'true' }
+  });
+  const res2 = matcher.findPeoplePanelButton(makeDocument([peopleOpen]));
+  assert.ok(res2);
+  assert.equal(res2.isExpanded, true);
+
+  const hostSettings = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People settings', 'aria-expanded': 'false' }
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([hostSettings])), null);
+});
+
+test('allowZeroOpacity allows background-tab fade-in Admit buttons without allowing display:none', () => {
+  const fadeBtn = makeElement({
+    tag: 'BUTTON',
+    text: 'Admit',
+    style: { opacity: '0' }
+  });
+  const hiddenBtn = makeElement({
+    tag: 'BUTTON',
+    text: 'Admit',
+    style: { display: 'none' }
+  });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), fadeBtn, hiddenBtn]
+  });
+  const doc = makeDocument([dialog]);
+
+  assert.equal(matcher.findAdmitActions(doc, { allowZeroOpacity: false }).length, 0);
+  const bgActions = matcher.findAdmitActions(doc, { allowZeroOpacity: true });
+  assert.equal(bgActions.length, 1);
+  assert.equal(bgActions[0].button, fadeBtn);
+});

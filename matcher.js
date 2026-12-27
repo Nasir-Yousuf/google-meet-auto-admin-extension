@@ -12,21 +12,25 @@
   const BUILTIN_LABELS = Object.freeze({
     admit: Object.freeze(['admit']),
     admitAll: Object.freeze(['admit all']),
-    viewAll: Object.freeze(['view all'])
+    viewAll: Object.freeze(['view all', 'show all'])
   });
 
   const BLOCKED_WORDS_RE =
     /\b(deny|denied|decline|declined|reject|rejected|block|blocked|remove|removed|dismiss|dismissed|cancel|cancelled|canceled|admitted|mute|muted|kick|report|settings|history|log|help)\b/i;
 
   const JOIN_CONTEXT_RE =
-    /\b(wants?\s+to\s+join|want\s+to\s+join|asking\s+to\s+join|waiting\s+to\s+join|waiting\s+to\s+be\s+admitted|requested?\s+to\s+join|waiting\s+in\s+the\s+lobby|people\s+want\s+to\s+join|someone\s+wants?\s+to\s+join|admit\s+all|deny\s+all|deny\s+entry|let\s+in)\b/i;
+    /\b(wants?\s+to\s+join|want\s+to\s+join|asking\s+to\s+join|asked\s+to\s+join|request(?:s|ed|ing)?\s+to\s+join|waiting\s+to\s+join|waiting\s+to\s+be\s+admitted|waiting\s+in\s+(?:the\s+)?lobby|people\s+want\s+to\s+join|someone\s+wants?\s+to\s+join|knocking|admit\s+all|deny\s+all|deny\s+entry|let\s+in)\b/i;
 
   const UNRECOGNIZED_PROMPT_RE =
-    /\b(wants?\s+to\s+join|want\s+to\s+join|asking\s+to\s+join|waiting\s+to\s+join|waiting\s+to\s+be\s+admitted|requested?\s+to\s+join|someone\s+wants?\s+to\s+join)\b/i;
+    /\b(wants?\s+to\s+join|want\s+to\s+join|asking\s+to\s+join|asked\s+to\s+join|request(?:s|ed|ing)?\s+to\s+join|waiting\s+to\s+join|waiting\s+to\s+be\s+admitted|waiting\s+in\s+(?:the\s+)?lobby|someone\s+wants?\s+to\s+join|knocking)\b/i;
+
+  const PEOPLE_BUTTON_RE = /\b(people|show everyone|participants?)\b/i;
+  const PEOPLE_WAITING_RE = /\b(waiting|asking|knock(?:ing)?|requests?|admit)\b/i;
+  const PEOPLE_BLOCKED_RE = /\b(settings|host|remove|mute|pin|chat|activities|tools|layout|effects|captions|present|share|leave|record|more options)\b/i;
 
   const DENY_SIBLING_RE = /\b(deny|decline|reject|dismiss|ignore)\b/i;
   const PANEL_ROLE_RE = /^(dialog|alertdialog|alert|complementary|aside|region)$/i;
-  const PANEL_LABEL_RE = /\b(people|waiting|join|participants?|admit|requests?|lobby)\b/i;
+  const PANEL_LABEL_RE = /\b(people|show everyone|waiting|join|participants?|admit|requests?|lobby)\b/i;
   const ICON_CLASS_RE =
     /(google-material-icons|google-symbols|material-icons|material-symbols|mat-icon)/i;
 
@@ -58,9 +62,10 @@
     return false;
   }
 
-  function isVisibleElement(el, win) {
+  function isVisibleElement(el, win, options) {
     if (!el) return false;
     if (el.isConnected === false) return false;
+    const opts = options || {};
     const view = win || global;
     if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
       return false;
@@ -71,7 +76,7 @@
         style &&
         (style.display === 'none' ||
           style.visibility === 'hidden' ||
-          style.opacity === '0' ||
+          (!opts.allowZeroOpacity && style.opacity === '0') ||
           style.pointerEvents === 'none')
       ) {
         return false;
@@ -468,7 +473,7 @@
 
     for (let i = 0; i < buttons.length; i += 1) {
       const button = buttons[i];
-      if (!isVisibleElement(button, view)) continue;
+      if (!isVisibleElement(button, view, { allowZeroOpacity: Boolean(opts.allowZeroOpacity) })) continue;
       const result = classifyButton(button, labels, {
         document: doc,
         autoOpenViewAll: opts.autoOpenViewAll
@@ -516,25 +521,104 @@
     return [];
   }
 
-  function detectUnrecognizedJoinPrompt(rootDoc, options) {
+  function hasWaitingAnnouncement(rootDoc, options) {
     const doc = rootDoc || global.document;
     if (!doc || typeof doc.querySelectorAll !== 'function') return false;
     const opts = options || {};
     const view = opts.window || doc.defaultView || global;
+    const visOpts = { allowZeroOpacity: true };
 
     const containers = doc.querySelectorAll(
-      '[role="dialog"], [role="alertdialog"], [role="alert"], [aria-live]'
+      '[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [aria-live]'
     );
 
     for (let i = 0; i < containers.length; i += 1) {
       const node = containers[i];
-      if (!isVisibleElement(node, view) || isInsideIgnoredContainer(node)) continue;
+      if (isInsideIgnoredContainer(node)) continue;
+      // aria-live regions in Google Meet are often visually offscreen or 1x1 sr-only nodes.
+      const isLive = typeof node.hasAttribute === 'function' && node.hasAttribute('aria-live');
+      if (!isLive && !isVisibleElement(node, view, visOpts)) continue;
       const txt = normalizeText(collectVisibleText(node));
       if (txt.length > 0 && txt.length <= 500 && UNRECOGNIZED_PROMPT_RE.test(txt)) {
         return true;
       }
     }
     return false;
+  }
+
+  function hasChildWaitingBadge(el) {
+    if (!el || typeof el.querySelectorAll !== 'function') return false;
+    const candidates = el.querySelectorAll('[data-badge], [aria-label]');
+    for (let i = 0; i < candidates.length; i += 1) {
+      const node = candidates[i];
+      if (typeof node.getAttribute === 'function') {
+        const badgeVal = normalizeText(node.getAttribute('data-badge') || '');
+        if (badgeVal && badgeVal !== '0') return true;
+        const aria = normalizeText(node.getAttribute('aria-label') || '');
+        if (PEOPLE_WAITING_RE.test(aria)) return true;
+      }
+    }
+    return false;
+  }
+
+  function isInsideDialogOrMenu(el) {
+    let cur = el.parentElement;
+    let depth = 0;
+    while (cur && depth < 8) {
+      if (typeof cur.getAttribute === 'function') {
+        const role = (cur.getAttribute('role') || '').toLowerCase();
+        if (role === 'dialog' || role === 'alertdialog' || role === 'menu' || role === 'listbox') {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  function findPeoplePanelButton(rootDoc, options) {
+    const doc = rootDoc || global.document;
+    if (!doc || typeof doc.querySelectorAll !== 'function') return null;
+    const opts = options || {};
+    const view = opts.window || doc.defaultView || global;
+    const buttons = doc.querySelectorAll('button, [role="button"]');
+
+    for (let i = 0; i < buttons.length; i += 1) {
+      const button = buttons[i];
+      if (isDisabledButton(button) || isInsideIgnoredContainer(button) || isInsideDialogOrMenu(button)) {
+        continue;
+      }
+      if (!isVisibleElement(button, view, { allowZeroOpacity: Boolean(opts.allowZeroOpacity) })) {
+        continue;
+      }
+      const signals = getButtonSignals(button, doc);
+      if (signals.allNonEmpty.length === 0) continue;
+
+      const combined = signals.allNonEmpty.join(' ');
+      if (!PEOPLE_BUTTON_RE.test(combined)) continue;
+      if (PEOPLE_BLOCKED_RE.test(combined)) continue;
+
+      const expanded =
+        typeof button.getAttribute === 'function' ? button.getAttribute('aria-expanded') : null;
+      if (expanded && expanded.toLowerCase() === 'true') {
+        return { button, isExpanded: true, hasWaitingBadge: false };
+      }
+
+      const rawFullText = normalizeText(button.innerText || button.textContent || '');
+      const hasWaitingBadge =
+        PEOPLE_WAITING_RE.test(combined) ||
+        PEOPLE_WAITING_RE.test(rawFullText) ||
+        hasChildWaitingBadge(button);
+
+      return { button, isExpanded: false, hasWaitingBadge };
+    }
+
+    return null;
+  }
+
+  function detectUnrecognizedJoinPrompt(rootDoc, options) {
+    return hasWaitingAnnouncement(rootDoc, options);
   }
 
   const api = {
@@ -545,6 +629,8 @@
     isVisibleElement,
     classifyButton,
     findAdmitActions,
+    hasWaitingAnnouncement,
+    findPeoplePanelButton,
     detectUnrecognizedJoinPrompt,
     isMeetingPath: shared.isMeetingPath
   };

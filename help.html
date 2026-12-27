@@ -49,7 +49,11 @@
           </div>
           <div>
             <dt>Auto-open waiting list</dt>
-            <dd>Opens grouped <em>View all</em> prompts inside join notifications so Admit all becomes visible.</dd>
+            <dd>Opens grouped <em>View all</em> / <em>Show all</em> prompts and clicks the collapsed <em>People</em> button whenever a waiting badge or live join announcement appears.</dd>
+          </div>
+          <div>
+            <dt>Keep People panel open</dt>
+            <dd>Automatically keeps Google Meet’s <em>People</em> drawer open while you host — recommended when you work in another window or share your screen so waiting students appear instantly.</dd>
           </div>
           <div>
             <dt>Toast notifications</dt>
@@ -71,6 +75,7 @@
         <ul>
           <li><strong><code>storage</code></strong> — saves your settings, counters, and privacy-safe activity locally.</li>
           <li><strong><code>activeTab</code></strong> — displays whether the tab you opened the popup on is a Google Meet room.</li>
+          <li><strong><code>alarms</code></strong> — sends a lightweight wake-up ping to active Meet tabs if Chrome throttles background timers.</li>
           <li><strong>Host scope</strong> — content script runs strictly on <code>https://meet.google.com/*</code>.</li>
           <li><strong>No participant names stored</strong> — activity logs record only counts, statuses, and timestamps. Zero analytics, tracking, or external requests.</li>
         </ul>
@@ -79,6 +84,7 @@
       <section class="card">
         <h2>Troubleshooting &amp; tips</h2>
         <ul>
+          <li><strong>Working in another window or sharing your screen:</strong> Turn on <em>Keep People panel open</em>, pin the Google Meet tab, and add <code>meet.google.com</code> to Chrome’s <em>Always keep these sites active</em> list (<code>chrome://settings/performance</code>). The extension must be installed in the same Chrome profile hosting the call.</li>
           <li><strong>Keep the host tab open:</strong> Chrome can pause discarded tabs. Keep your Meet tab open while teaching.</li>
           <li><strong>“Check UI” warning:</strong> A join prompt was detected without a recognized button. If your Meet UI is non-English, add custom labels in Settings. Google Meet updates can also change button labels.</li>
           <li><strong>After updating the extension:</strong> Click refresh on <em>Meet Auto Admit</em> at <code>chrome://extensions</code> and reload your open Meet tab.</li>

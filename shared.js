@@ -20,7 +20,8 @@
     UPDATE_SETTINGS: 'UPDATE_SETTINGS',
     RESET_COUNTERS: 'RESET_COUNTERS',
     CLEAR_ACTIVITY: 'CLEAR_ACTIVITY',
-    GET_STATE: 'GET_STATE'
+    GET_STATE: 'GET_STATE',
+    SCAN_NOW: 'SCAN_NOW'
   });
 
   const TAB_STATES = Object.freeze({
@@ -65,6 +66,7 @@
     delayMs: 400,
     showToast: true,
     autoOpenViewAll: true,
+    keepPeoplePanelOpen: false,
     theme: 'system',
     customLabels: DEFAULT_CUSTOM_LABELS
   });
@@ -81,6 +83,7 @@
     'delayMs',
     'showToast',
     'autoOpenViewAll',
+    'keepPeoplePanelOpen',
     'theme',
     'customLabels'
   ]);
@@ -190,6 +193,10 @@
         typeof src.autoOpenViewAll === 'boolean'
           ? src.autoOpenViewAll
           : DEFAULT_SETTINGS.autoOpenViewAll,
+      keepPeoplePanelOpen:
+        typeof src.keepPeoplePanelOpen === 'boolean'
+          ? src.keepPeoplePanelOpen
+          : DEFAULT_SETTINGS.keepPeoplePanelOpen,
       theme: sanitizeTheme(src.theme),
       customLabels
     };
@@ -216,6 +223,12 @@
       typeof raw.autoOpenViewAll === 'boolean'
     ) {
       patch.autoOpenViewAll = raw.autoOpenViewAll;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(raw, 'keepPeoplePanelOpen') &&
+      typeof raw.keepPeoplePanelOpen === 'boolean'
+    ) {
+      patch.keepPeoplePanelOpen = raw.keepPeoplePanelOpen;
     }
     if (Object.prototype.hasOwnProperty.call(raw, 'theme') && ALLOWED_THEMES.includes(raw.theme)) {
       patch.theme = raw.theme;
@@ -424,6 +437,7 @@
     switch (type) {
       case MESSAGE_TYPES.GET_STATE:
       case MESSAGE_TYPES.CLEAR_ACTIVITY:
+      case MESSAGE_TYPES.SCAN_NOW:
         return { ok: true, type, payload: {} };
 
       case MESSAGE_TYPES.RESET_COUNTERS: {
