@@ -218,10 +218,10 @@ function makeDocument(rootChildren = []) {
       return makeElement({ tag, ownerDocument: doc });
     },
     querySelectorAll(selector) {
-      return queryBySelector(body, selector);
+      return queryBySelector(doc.body, selector);
     },
     getElementById(id) {
-      return findById(body, id);
+      return findById(doc.body, id);
     }
   };
   body.ownerDocument = doc;
@@ -325,6 +325,7 @@ function createChromeMock({
 
   const tabsStore = structuredClone(initialTabs);
   const alarmsCreated = [];
+  const alarmsStore = new Map();
   const injectedScripts = [];
   const tabMessages = [];
   let tabMessageHandler = null;
@@ -441,16 +442,23 @@ function createChromeMock({
         },
         sendMessage: (tabId, msg, cb) => {
           tabMessages.push({ tabId, msg });
+          const finish = (res) => {
+            if (res && res.__lastError) {
+              runtime.lastError = { message: res.__lastError };
+              if (cb) cb(undefined);
+              runtime.lastError = null;
+              return;
+            }
+            if (cb) cb(res);
+          };
           queueMicrotask(() => {
             if (typeof tabMessageHandler === 'function') {
               const res = tabMessageHandler(tabId, msg);
-              if (res && res.__lastError) {
-                runtime.lastError = { message: res.__lastError };
-                if (cb) cb(undefined);
-                runtime.lastError = null;
+              if (res && typeof res.then === 'function') {
+                res.then(finish, (err) => finish({ __lastError: err && err.message ? err.message : 'send_failed' }));
                 return;
               }
-              if (cb) cb(res);
+              finish(res);
               return;
             }
             runtime.lastError = { message: 'Could not establish connection. Receiving end does not exist.' };
@@ -469,7 +477,21 @@ function createChromeMock({
       },
       alarms: {
         create: (name, info) => {
-          alarmsCreated.push({ name, info });
+          const entry = { name, info: structuredClone(info || {}) };
+          alarmsCreated.push(entry);
+          alarmsStore.set(name, entry);
+        },
+        get: (name, cb) => {
+          queueMicrotask(() => {
+            if (errorRef.lastErrorMessage) {
+              runtime.lastError = { message: errorRef.lastErrorMessage };
+              if (cb) cb(undefined);
+              runtime.lastError = null;
+              return;
+            }
+            const existing = alarmsStore.get(name);
+            if (cb) cb(existing ? structuredClone(existing) : undefined);
+          });
         },
         onAlarm: { addListener: (fn) => alarmListeners.push(fn) }
       },
@@ -486,6 +508,7 @@ function createChromeMock({
     _badgesByTab: badgesByTab,
     _tabs: tabsStore,
     _alarmsCreated: alarmsCreated,
+    _alarmsStore: alarmsStore,
     _injectedScripts: injectedScripts,
     _tabMessages: tabMessages,
     _setTabMessageHandler: (fn) => {

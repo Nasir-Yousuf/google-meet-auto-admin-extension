@@ -49,7 +49,13 @@ function createContentEnv({
     }
     trigger(addedNodes, extra = {}) {
       if (!this.disconnected) {
-        this.cb([{ target: extra.target || doc.body, type: extra.type || 'childList', addedNodes, attributeName: extra.attributeName }]);
+        this.cb([{
+          target: extra.target || doc.body,
+          type: extra.type || 'childList',
+          addedNodes,
+          removedNodes: extra.removedNodes || [],
+          attributeName: extra.attributeName
+        }]);
       }
     }
   }
@@ -581,4 +587,242 @@ test('does not deadlock when confirmTimer is throttled and dispatches Wiz pointe
   await flushMicrotasks();
   const confirms = env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.CONFIRM_ACTION);
   assert.equal(confirms.length, 2);
+});
+
+test('visible but unfocused window uses background execution path while rejecting unsafe candidates', async () => {
+  const doc = makeDocument();
+  doc.hidden = false;
+  doc.visibilityState = 'visible';
+  doc._setFocused(false);
+
+  const strayBtn = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const hiddenBtn = makeElement({ tag: 'BUTTON', text: 'Admit', style: { display: 'none' } });
+  const ariaHiddenWrap = makeElement({
+    tag: 'DIV',
+    attrs: { 'aria-hidden': 'true' },
+    children: [makeElement({ tag: 'BUTTON', text: 'Admit' })]
+  });
+  const fadeBtn = makeElement({
+    tag: 'BUTTON',
+    text: 'Admit',
+    style: { opacity: '0' },
+    onClick: () => fadeBtn.remove()
+  });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), hiddenBtn, ariaHiddenWrap, fadeBtn]
+  });
+  doc.body.appendChild(strayBtn);
+  doc.body.appendChild(dialog);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 2000, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Executes immediately (0ms) despite delayMs=2000 and document.hidden=false
+  assert.equal(fadeBtn.clickCount, 1);
+  assert.equal(strayBtn.clickCount, 0);
+  assert.equal(hiddenBtn.clickCount, 0);
+  assert.equal(ariaHiddenWrap.childNodes[0].clickCount, 0);
+  assert.ok(env.observers[0].observeOptions.attributeFilter.includes('aria-pressed'));
+});
+
+test('window blur flushes eligible queued action immediately and rejects stale queued actions', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  doc.body.appendChild(dialog);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 2000, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Queue in focused foreground window (past 150ms scan throttle, well before 2000ms action delay)
+  env.observers[0].trigger([dialog]);
+  env.advanceTimers(200);
+  assert.equal(admit.clickCount, 0);
+
+  // User switches to another desktop app -> blur flushes queued action immediately
+  doc._setFocused(false);
+  env.fakeWindow.dispatchEvent('blur');
+  assert.equal(admit.clickCount, 1);
+
+  // Queue a second action, then detach button before blur -> stale action must NOT click
+  doc._setFocused(true);
+  const stale = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  dialog.appendChild(stale);
+  env.observers[0].trigger([stale]);
+  env.advanceTimers(200);
+  assert.equal(stale.clickCount, 0);
+
+  stale.remove();
+  doc._setFocused(false);
+  env.fakeWindow.dispatchEvent('blur');
+  await flushMicrotasks();
+  assert.equal(stale.clickCount, 0);
+});
+
+test('replaced document.body triggers observer recovery on SYNC_TAB_STATE and scans new body', async () => {
+  const doc = makeDocument();
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+  assert.equal(env.observers.length, 1);
+  assert.equal(env.observers[0].observeTarget, doc.body);
+
+  // Replace document.body (old body may even remain connected in synthetic edge case)
+  const oldBody = doc.body;
+  const newBody = makeElement({ tag: 'BODY', ownerDocument: doc });
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => admit.remove() });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  newBody.appendChild(dialog);
+  doc.body = newBody;
+
+  const pingBefore = await env.mock._send({ type: shared.MESSAGE_TYPES.PING_CONTENT, payload: {} });
+  assert.equal(pingBefore.ok, true);
+  // PING_CONTENT already reattached to the new body
+  assert.equal(env.observers.length, 2);
+  assert.equal(env.observers[0].disconnected, true);
+  assert.equal(env.observers[1].observeTarget, newBody);
+  assert.notEqual(env.observers[1].observeTarget, oldBody);
+
+  // Replace body again and verify SYNC_TAB_STATE on an already-enabled tab recovers and clicks
+  const thirdBody = makeElement({ tag: 'BODY', ownerDocument: doc });
+  const admit2 = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => admit2.remove() });
+  thirdBody.appendChild(
+    makeElement({
+      tag: 'DIV',
+      attrs: { role: 'dialog' },
+      children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit2]
+    })
+  );
+  doc.body = thirdBody;
+
+  const syncRes = await env.mock._send({
+    type: shared.MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: { tabId: 42, enabled: true }
+  });
+  assert.equal(syncRes.ok, true);
+  await flushMicrotasks();
+
+  assert.equal(env.observers.length, 3);
+  assert.equal(env.observers[1].disconnected, true);
+  assert.equal(env.observers[2].observeTarget, thirdBody);
+  assert.equal(admit2.clickCount, 1);
+});
+
+test('removedNodes-only mutation resolves pending confirmation without waiting for confirm timer', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => admit.remove() });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  doc.body.appendChild(dialog);
+  doc._setFocused(false);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 400, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+  assert.equal(admit.clickCount, 1);
+  assert.equal(env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.CONFIRM_ACTION).length, 0);
+
+  // Only removedNodes mutation fires (no addedNodes, no attribute change, no timer advance)
+  env.observers[0].trigger([], { type: 'childList', removedNodes: [admit] });
+  await flushMicrotasks();
+
+  assert.equal(env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.CONFIRM_ACTION).length, 1);
+});
+
+test('repeated scans never close an already-open People panel and avoid toggling ambiguous buttons', async () => {
+  const doc = makeDocument();
+  const peopleBtn = makeElement({ tag: 'BUTTON', attrs: { 'aria-label': 'People' } });
+  const openDrawer = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'complementary', 'aria-label': 'People' },
+    children: [makeElement({ tag: 'SPAN', text: 'In call' })]
+  });
+  doc.body.appendChild(peopleBtn);
+  doc.body.appendChild(openDrawer);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false, keepPeoplePanelOpen: true },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Repeated scans and timer advances must never click the People toggle
+  env.observers[0].trigger([openDrawer]);
+  env.advanceTimers(35000);
+  assert.equal(peopleBtn.clickCount, 0);
+
+  // Ambiguous button with no state attr and no visible drawer: click at most once (no toggle loop)
+  openDrawer.remove();
+  env.observers[0].trigger([peopleBtn]);
+  env.advanceTimers(35000);
+  assert.equal(peopleBtn.clickCount, 1);
+});
+
+test('content script rejects stale out-of-order SYNC_TAB_STATE and honors rapid OFF -> ON sequence', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => admit.remove() });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  // Newer OFF (syncSeq: 2) arrives first
+  const offRes = await env.mock._send({
+    type: shared.MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: { tabId: 9, enabled: false, syncSeq: 2 }
+  });
+  assert.equal(offRes.stale, false);
+  assert.equal(offRes.syncSeq, 2);
+
+  // Older ON (syncSeq: 1) arrives late -> MUST be rejected
+  doc.body.appendChild(dialog);
+  const staleRes = await env.mock._send({
+    type: shared.MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: { tabId: 9, enabled: true, syncSeq: 1 }
+  });
+  assert.equal(staleRes.stale, true);
+  assert.equal(staleRes.syncSeq, 2);
+  await flushMicrotasks();
+  assert.equal(admit.clickCount, 0);
+
+  // Newer ON (syncSeq: 3) arrives -> accepted and admits
+  const onRes = await env.mock._send({
+    type: shared.MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: { tabId: 9, enabled: true, syncSeq: 3 }
+  });
+  assert.equal(onRes.stale, false);
+  assert.equal(onRes.syncSeq, 3);
+  env.advanceTimers(200);
+  await flushMicrotasks();
+  assert.equal(admit.clickCount, 1);
 });

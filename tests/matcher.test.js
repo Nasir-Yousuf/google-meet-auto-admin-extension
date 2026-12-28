@@ -416,3 +416,244 @@ test('handles expanded waiting phrases, opacity 0.0, deep hidden ancestors, comp
   });
   assert.equal(matcher.findAdmitActions(makeDocument([hiddenWrap])).length, 0);
 });
+
+test('recognizes aria-pressed=true, strict waiting badges, and host-labeled People buttons safely', () => {
+  const pressedOpen = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-pressed': 'true' }
+  });
+  const pressedRes = matcher.findPeoplePanelButton(makeDocument([pressedOpen]));
+  assert.ok(pressedRes);
+  assert.equal(pressedRes.isExpanded, true);
+  assert.equal(pressedRes.hasWaitingBadge, false);
+
+  // Plain numeric span without waiting evidence (likely active participant count) -> false
+  const plainCountBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'Show everyone', 'aria-expanded': 'false' },
+    children: [
+      makeElement({ tag: 'I', text: 'people', attrs: { class: 'google-material-icons', 'aria-hidden': 'true' } }),
+      makeElement({ tag: 'SPAN', text: '2' })
+    ]
+  });
+  const plainCountRes = matcher.findPeoplePanelButton(makeDocument([plainCountBtn]));
+  assert.ok(plainCountRes);
+  assert.equal(plainCountRes.isExpanded, false);
+  assert.equal(plainCountRes.hasWaitingBadge, false);
+
+  // Bare unrelated numeric aria-label without waiting/badge context -> false
+  const unrelatedNumericAriaBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    children: [makeElement({ tag: 'DIV', attrs: { 'aria-label': '3' } })]
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([unrelatedNumericAriaBtn])).hasWaitingBadge, false);
+
+  // data-badge="false" / "0" / "none" -> false
+  for (const val of ['false', '0', 'none']) {
+    const btn = makeElement({
+      tag: 'BUTTON',
+      attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+      children: [makeElement({ tag: 'SPAN', text: '1', attrs: { 'data-badge': val } })]
+    });
+    assert.equal(matcher.findPeoplePanelButton(makeDocument([btn])).hasWaitingBadge, false);
+  }
+
+  // Generic participant-count class or aria-label -> false
+  const activeParticipantBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    children: [
+      makeElement({ tag: 'SPAN', text: '5', attrs: { class: 'participant-count', 'data-count': '5' } }),
+      makeElement({ tag: 'SPAN', text: '5', attrs: { 'aria-label': '5 participants' } })
+    ]
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([activeParticipantBtn])).hasWaitingBadge, false);
+
+  // Legitimate numeric waiting badges (single & multiple waiting participants) -> true
+  const waitingClassBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'Show everyone', 'aria-expanded': 'false' },
+    children: [makeElement({ tag: 'SPAN', text: '2', attrs: { class: 'waiting-badge' } })]
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([waitingClassBtn])).hasWaitingBadge, true);
+
+  const waitingDataAttrBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    children: [makeElement({ tag: 'SPAN', text: '4', attrs: { 'data-waiting-count': '4' } })]
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([waitingDataAttrBtn])).hasWaitingBadge, true);
+
+  const positiveDataBadgeBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    children: [makeElement({ tag: 'SPAN', text: '5', attrs: { 'data-badge': '5' } })]
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([positiveDataBadgeBtn])).hasWaitingBadge, true);
+
+  const pendingContainerBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    children: [
+      makeElement({
+        tag: 'DIV',
+        attrs: { class: 'pending-indicator' },
+        children: [makeElement({ tag: 'SPAN', text: '7' })]
+      })
+    ]
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([pendingContainerBtn])).hasWaitingBadge, true);
+
+  // Number outside People button must NOT mark it as having a waiting badge
+  const plainPeopleBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    children: [makeElement({ tag: 'I', text: 'people', attrs: { class: 'google-material-icons', 'aria-hidden': 'true' } })]
+  });
+  const clockDiv = makeElement({ tag: 'SPAN', text: '5' });
+  const plainRes = matcher.findPeoplePanelButton(makeDocument([clockDiv, plainPeopleBtn]));
+  assert.ok(plainRes);
+  assert.equal(plainRes.hasWaitingBadge, false);
+
+  // People button mentioning "host" is allowed; "host controls" remains blocked
+  const hostPeopleBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People (host)', 'aria-expanded': 'false' }
+  });
+  const hostRes = matcher.findPeoplePanelButton(makeDocument([hostPeopleBtn]));
+  assert.ok(hostRes);
+  assert.equal(hostRes.button, hostPeopleBtn);
+
+  const hostControlsBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People — host controls', 'aria-expanded': 'false' }
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([hostControlsBtn])), null);
+});
+
+test('detects mounted open People panel even without aria-expanded or aria-pressed', () => {
+  // Open panel via aria-expanded="true"
+  const expandedBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'true' }
+  });
+  assert.equal(matcher.findPeoplePanelButton(makeDocument([expandedBtn])).isExpanded, true);
+
+  // Open panel via mounted complementary drawer with NO state attrs on button
+  const plainBtn = makeElement({ tag: 'BUTTON', attrs: { 'aria-label': 'People' } });
+  const openDrawer = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'complementary', 'aria-label': 'People' },
+    children: [makeElement({ tag: 'SPAN', text: 'In call' })]
+  });
+  const drawerRes = matcher.findPeoplePanelButton(makeDocument([plainBtn, openDrawer]));
+  assert.equal(drawerRes.isExpanded, true);
+  assert.equal(drawerRes.stateKnown, true);
+
+  // Open panel via <aside> heading with NO aria-label
+  const asideDrawer = makeElement({
+    tag: 'ASIDE',
+    children: [makeElement({ tag: 'H2', text: 'People' })]
+  });
+  assert.equal(matcher.hasOpenPeoplePanel(makeDocument([asideDrawer])), true);
+
+  // Hidden panel must NOT be treated as open
+  const hiddenDrawer = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'complementary', 'aria-label': 'People', 'aria-hidden': 'true' }
+  });
+  const hiddenRes = matcher.findPeoplePanelButton(makeDocument([plainBtn, hiddenDrawer]));
+  assert.equal(hiddenRes.isExpanded, false);
+  assert.equal(hiddenRes.stateKnown, false);
+
+  // Detached panel must NOT be treated as open
+  const detachedDrawer = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'complementary', 'aria-label': 'People' }
+  });
+  const docWithDetached = makeDocument([detachedDrawer]);
+  detachedDrawer.remove();
+  assert.equal(detachedDrawer.isConnected, false);
+  assert.equal(matcher.hasOpenPeoplePanel(docWithDetached), false);
+
+  // Floating join toast dialog must NOT be treated as an open People drawer
+  const joinToast = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' })]
+  });
+  assert.equal(matcher.hasOpenPeoplePanel(makeDocument([joinToast])), false);
+});
+
+test('matches count-suffixed Admit and Admit all variants conservatively while keeping multilingual support', () => {
+  const admitAllParen = makeElement({ tag: 'BUTTON', text: 'Admit all (3)' });
+  const panel1 = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Waiting to join' }), admitAllParen]
+  });
+  const res1 = matcher.findAdmitActions(makeDocument([panel1]));
+  assert.equal(res1.length, 1);
+  assert.equal(res1[0].kind, 'admitAll');
+  assert.equal(res1[0].count, 3);
+
+  const admitAllSpace = makeElement({ tag: 'BUTTON', text: 'Admit all 4' });
+  const panel2 = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Waiting to join' }), admitAllSpace]
+  });
+  const res2 = matcher.findAdmitActions(makeDocument([panel2]));
+  assert.equal(res2.length, 1);
+  assert.equal(res2[0].kind, 'admitAll');
+  assert.equal(res2[0].count, 4);
+
+  const admitOne = makeElement({ tag: 'BUTTON', text: 'Admit (1)' });
+  const panel3 = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admitOne]
+  });
+  const res3 = matcher.findAdmitActions(makeDocument([panel3]));
+  assert.equal(res3.length, 1);
+  assert.equal(res3[0].kind, 'admit');
+  assert.equal(res3[0].count, 1);
+
+  // Stray / invalid variants must be rejected
+  const strayCount = makeElement({ tag: 'BUTTON', text: 'Admit (1)' });
+  const unrelated = makeElement({
+    tag: 'DIV',
+    children: [makeElement({ tag: 'SPAN', text: 'Unrelated widget' }), strayCount]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([unrelated])).length, 0);
+
+  const zeroCount = makeElement({ tag: 'BUTTON', text: 'Admit all (0)' });
+  const zeroDialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Waiting to join' }), zeroCount]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([zeroDialog])).length, 0);
+
+  const nonDigit = makeElement({ tag: 'BUTTON', text: 'Admit notes' });
+  const notesDialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), nonDigit]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([notesDialog])).length, 0);
+
+  // Custom non-English label with count suffix still works
+  const esPanel = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'BUTTON', text: 'Admitir todos (2)' })]
+  });
+  const esRes = matcher.findAdmitActions(makeDocument([esPanel]), {
+    customLabels: { admitAll: ['Admitir todos'] }
+  });
+  assert.equal(esRes.length, 1);
+  assert.equal(esRes[0].kind, 'admitAll');
+  assert.equal(esRes[0].count, 2);
+});

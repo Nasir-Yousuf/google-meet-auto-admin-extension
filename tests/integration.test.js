@@ -320,3 +320,284 @@ test('supports resetting session vs total counters, clearing activity/diag log, 
   state = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
   assert.equal(state.session.tabsById['77'], undefined);
 });
+
+test('ensureReconcileAlarm creates missing alarm once and does not reset existing alarm on SW restart', async () => {
+  const mock = createChromeMock();
+  bootBackground(mock);
+  await flushMicrotasks();
+  assert.equal(mock._alarmsCreated.length, 1);
+  assert.equal(mock._alarmsCreated[0].name, 'meet-auto-admit-reconcile');
+  assert.equal(mock._alarmsCreated[0].info.periodInMinutes, 1);
+
+  // Restart service worker with alarm already registered -> must NOT recreate it
+  bootBackground(mock);
+  mock._triggerStartup();
+  await flushMicrotasks();
+  assert.equal(mock._alarmsCreated.length, 1);
+
+  // If alarm API reports an error on get(), do not crash or recreate blindly
+  mock._alarmsStore.clear();
+  mock._errorRef.lastErrorMessage = 'Alarm API error';
+  bootBackground(mock);
+  await flushMicrotasks();
+  assert.equal(mock._alarmsCreated.length, 1);
+  mock._errorRef.lastErrorMessage = null;
+});
+
+test('reconcile alarm and window focus loss dispatch SCAN_NOW only to eligible enabled Meet tabs', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 1, windowId: 10, url: 'https://meet.google.com/aaa-bbbb-ccc', active: true, discarded: false },
+      { id: 2, windowId: 10, url: 'https://meet.google.com/ddd-eeee-fff', active: false, discarded: false },
+      { id: 3, windowId: 10, url: 'https://meet.google.com/ggg-hhhh-iii', active: false, discarded: true },
+      { id: 4, windowId: 10, url: 'https://meet.google.com/landing', active: false, discarded: false }
+    ]
+  });
+  mock._setTabMessageHandler((tabId, msg) => {
+    if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+      return { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'visible', windowFocused: true };
+    }
+    return { ok: true };
+  });
+
+  bootBackground(mock);
+  mock._triggerInstalled();
+  await flushMicrotasks();
+
+  // Disable tab 2 independently
+  await mock._send({ type: shared.MESSAGE_TYPES.SET_TAB_ENABLED, payload: { tabId: 2, enabled: false } });
+  mock._tabMessages.length = 0;
+
+  // Fire reconcile alarm -> only enabled non-discarded Meet room tab 1 gets SCAN_NOW
+  mock._triggerAlarm({ name: 'meet-auto-admit-reconcile' });
+  await flushMicrotasks();
+
+  const alarmScans = mock._tabMessages
+    .filter((m) => m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW)
+    .map((m) => m.tabId);
+  assert.deepEqual(alarmScans, [1]);
+
+  // Simulate Meet window losing focus -> syncs both connected tabs, sends SCAN_NOW only to enabled tab 1
+  mock._tabMessages.length = 0;
+  mock._triggerWindowFocusChanged(-1);
+  await flushMicrotasks();
+
+  const syncs = mock._tabMessages.filter((m) => m.msg.type === shared.MESSAGE_TYPES.SYNC_TAB_STATE);
+  assert.ok(syncs.some((m) => m.tabId === 1 && m.msg.payload.windowFocused === false && m.msg.payload.enabled === true));
+  assert.ok(syncs.some((m) => m.tabId === 2 && m.msg.payload.windowFocused === false && m.msg.payload.enabled === false));
+
+  const blurScans = mock._tabMessages
+    .filter((m) => m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW)
+    .map((m) => m.tabId);
+  assert.deepEqual(blurScans, [1]);
+
+  // Manual activation of connected enabled tab 1 dispatches SCAN_NOW; disabled tab 2 does not
+  mock._tabMessages.length = 0;
+  mock._triggerTabActivated({ tabId: 1 });
+  mock._triggerTabActivated({ tabId: 2 });
+  await flushMicrotasks();
+
+  const actScans = mock._tabMessages
+    .filter((m) => m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW)
+    .map((m) => m.tabId);
+  assert.deepEqual(actScans, [1]);
+});
+
+test('handles SCAN_NOW delivery failures gracefully without breaking service worker', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 88, windowId: 1, url: 'https://meet.google.com/aaa-bbbb-ccc', active: true, discarded: false }
+    ]
+  });
+  mock._setTabMessageHandler((tabId, msg) => {
+    if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+      return { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'visible', windowFocused: true };
+    }
+    if (msg.type === shared.MESSAGE_TYPES.SCAN_NOW) {
+      return { __lastError: 'The message port closed before a response was received.' };
+    }
+    return { ok: true };
+  });
+
+  bootBackground(mock);
+  mock._triggerInstalled();
+  await flushMicrotasks();
+
+  mock._triggerAlarm({ name: 'meet-auto-admit-reconcile' });
+  await flushMicrotasks();
+
+  const state = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(state.ok, true);
+  assert.equal(state.session.tabsById['88'].connected, true);
+});
+
+test('stale reconciliation cannot re-enable a tab toggled OFF or dispatch SCAN_NOW; rapid OFF -> ON and multi-tab remain consistent', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 11, windowId: 1, url: 'https://meet.google.com/aaa-bbbb-ccc', active: true, discarded: false },
+      { id: 22, windowId: 1, url: 'https://meet.google.com/ddd-eeee-fff', active: false, discarded: false }
+    ]
+  });
+
+  // Track the simulated content script's view of syncSeq & enabled per tab
+  const tabView = {
+    11: { syncSeq: 0, enabled: false },
+    22: { syncSeq: 0, enabled: false }
+  };
+  let interceptTab11OffDuringAlarm = false;
+
+  mock._setTabMessageHandler((tabId, msg) => {
+    if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+      return { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'visible', windowFocused: true };
+    }
+    if (msg.type === shared.MESSAGE_TYPES.SYNC_TAB_STATE) {
+      const incoming = msg.payload.syncSeq;
+      if (interceptTab11OffDuringAlarm && tabId === 11 && msg.payload.enabled === true) {
+        // Simulate user toggling tab 11 OFF while older reconciliation sync is in flight!
+        interceptTab11OffDuringAlarm = false;
+        return mock._send({ type: shared.MESSAGE_TYPES.SET_TAB_ENABLED, payload: { tabId: 11, enabled: false } })
+          .then(() => {
+            if (incoming < tabView[11].syncSeq) {
+              return { ok: true, stale: true, syncSeq: tabView[11].syncSeq };
+            }
+            tabView[11] = { syncSeq: incoming, enabled: msg.payload.enabled };
+            return { ok: true, stale: false, syncSeq: incoming };
+          });
+      }
+      if (Number.isInteger(incoming) && incoming < tabView[tabId].syncSeq) {
+        return { ok: true, stale: true, syncSeq: tabView[tabId].syncSeq };
+      }
+      if (Number.isInteger(incoming)) tabView[tabId].syncSeq = incoming;
+      tabView[tabId].enabled = msg.payload.enabled;
+      return { ok: true, stale: false, syncSeq: tabView[tabId].syncSeq };
+    }
+    return { ok: true };
+  });
+
+  bootBackground(mock);
+  mock._triggerInstalled();
+  await flushMicrotasks();
+
+  // Trigger stale reconciliation race: alarm reads enabled=true, user switches tab 11 OFF before alarm's SCAN_NOW
+  mock._tabMessages.length = 0;
+  interceptTab11OffDuringAlarm = true;
+  mock._triggerAlarm({ name: 'meet-auto-admit-reconcile' });
+  await flushMicrotasks(16);
+
+  const stateAfterRace = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(stateAfterRace.session.tabsById['11'].enabled, false);
+  assert.equal(tabView[11].enabled, false);
+  assert.equal(stateAfterRace.session.tabsById['22'].enabled, null);
+  assert.equal(tabView[22].enabled, true);
+  // Tab 11 must NOT receive SCAN_NOW after being disabled; tab 22 still receives it
+  const tab11Scans = mock._tabMessages.filter((m) => m.tabId === 11 && m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW);
+  const tab22Scans = mock._tabMessages.filter((m) => m.tabId === 22 && m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW);
+  assert.equal(tab11Scans.length, 0);
+  assert.ok(tab22Scans.length >= 1);
+
+  // Rapid OFF -> ON on tab 11 keeps monotonic syncSeq and leaves tab 11 ON without affecting tab 22
+  const seqBefore = stateAfterRace.session.tabsById['11'].syncSeq;
+  await mock._send({ type: shared.MESSAGE_TYPES.SET_TAB_ENABLED, payload: { tabId: 11, enabled: false } });
+  await mock._send({ type: shared.MESSAGE_TYPES.SET_TAB_ENABLED, payload: { tabId: 11, enabled: true } });
+  const finalState = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(finalState.session.tabsById['11'].enabled, true);
+  assert.ok(finalState.session.tabsById['11'].syncSeq >= seqBefore + 2);
+  assert.equal(tabView[11].enabled, true);
+  assert.equal(tabView[22].enabled, true);
+});
+
+test('tabs.onActivated verifies live tab state and skips redundant SCAN_NOW on load_complete', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 31, windowId: 1, url: 'https://meet.google.com/aaa-bbbb-ccc', active: true, discarded: false }
+    ]
+  });
+  mock._setTabMessageHandler((tabId, msg) => {
+    if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+      return { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'visible', windowFocused: true };
+    }
+    return { ok: true, stale: false };
+  });
+
+  bootBackground(mock);
+  mock._triggerInstalled();
+  await flushMicrotasks();
+
+  // load_complete syncs via SYNC_TAB_STATE and should NOT send a redundant SCAN_NOW
+  mock._tabMessages.length = 0;
+  mock._triggerTabUpdated(31, { status: 'complete' }, mock._tabs[0]);
+  await flushMicrotasks();
+  assert.equal(
+    mock._tabMessages.filter((m) => m.msg.type === shared.MESSAGE_TYPES.SYNC_TAB_STATE).length,
+    1
+  );
+  assert.equal(
+    mock._tabMessages.filter((m) => m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW).length,
+    0
+  );
+
+  // If live tab was discarded before onUpdated updated session, onActivated must NOT send SCAN_NOW
+  mock._tabs[0].discarded = true;
+  mock._tabMessages.length = 0;
+  mock._triggerTabActivated({ tabId: 31 });
+  await flushMicrotasks();
+  assert.equal(
+    mock._tabMessages.filter((m) => m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW).length,
+    0
+  );
+  const discardedState = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(discardedState.session.tabsById['31'].discarded, true);
+
+  // If live tab navigated away from Meet, onActivated must clean up session record and NOT send SCAN_NOW
+  mock._tabs[0].discarded = false;
+  mock._tabs[0].url = 'https://example.com/';
+  mock._tabMessages.length = 0;
+  mock._triggerTabActivated({ tabId: 31 });
+  await flushMicrotasks();
+  assert.equal(
+    mock._tabMessages.filter((m) => m.msg.type === shared.MESSAGE_TYPES.SCAN_NOW).length,
+    0
+  );
+  const leftState = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(leftState.session.tabsById['31'], undefined);
+});
+
+test('chrome.tabs.onReplaced during tab discard preserves explicit enabled=false override, counters, and syncSeq', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 41, windowId: 1, url: 'https://meet.google.com/ddd-eeee-fff', active: false, discarded: false }
+    ]
+  });
+  mock._setTabMessageHandler((tabId, msg) => {
+    if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+      return { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'hidden', windowFocused: false };
+    }
+    return { ok: true, stale: false };
+  });
+
+  bootBackground(mock);
+  mock._triggerInstalled();
+  await flushMicrotasks();
+
+  await mock._send({ type: shared.MESSAGE_TYPES.SET_TAB_ENABLED, payload: { tabId: 41, enabled: false } });
+  await mock._send({
+    type: shared.MESSAGE_TYPES.REPORT_ACTION,
+    payload: { actionId: 'adm_disc_001', kind: 'admit', count: 2 }
+  }, 41);
+  const before = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  const prevSeq = before.session.tabsById['41'].syncSeq;
+
+  // Simulate Chrome discarding tab 41 and assigning replacement tab ID 42 (discarded: true)
+  mock._tabs[0] = { id: 42, windowId: 1, url: 'https://meet.google.com/ddd-eeee-fff', active: false, discarded: true };
+  mock._triggerTabReplaced(42, 41);
+  await flushMicrotasks();
+
+  const after = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(after.session.tabsById['41'], undefined);
+  assert.ok(after.session.tabsById['42']);
+  assert.equal(after.session.tabsById['42'].enabled, false);
+  assert.equal(after.session.tabsById['42'].discarded, true);
+  assert.equal(after.session.tabsById['42'].sessionActions, 2);
+  assert.ok(after.session.tabsById['42'].syncSeq > prevSeq);
+  assert.equal(mock._badgesByTab[42].text, 'OFF');
+});

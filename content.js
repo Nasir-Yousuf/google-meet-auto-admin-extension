@@ -48,8 +48,11 @@
     'aria-label',
     'aria-labelledby',
     'aria-expanded',
+    'aria-pressed',
+    'aria-selected',
     'aria-hidden',
     'aria-disabled',
+    'data-panel-open',
     'data-badge',
     'data-tooltip',
     'title',
@@ -68,6 +71,7 @@
   let tabId = null;
   let hasBackgroundSync = false;
   let registrationPending = true;
+  let lastSyncSeq = 0;
   let lastWindowFocused = null;
   let lastPath = typeof location !== 'undefined' ? location.pathname : '';
   let lastReportedState = null;
@@ -85,6 +89,7 @@
 
   const lastClickedAt = new WeakMap();
   let lastPeopleClickAt = 0;
+  let keepOpenAttempted = false;
   let queuedAction = null; // { id, kind, button, count, container, queuedAt, targetDelayMs }
   const confirmingActions = new Map(); // actionId -> { id, kind, button, clickedAt, timerId }
   let scanTimer = null;
@@ -131,7 +136,13 @@
   }
 
   function isObserverActive() {
-    return Boolean(observer && observedRoot && observedRoot.isConnected !== false);
+    return Boolean(
+      observer &&
+      typeof document !== 'undefined' &&
+      document.body &&
+      observedRoot === document.body &&
+      observedRoot.isConnected !== false
+    );
   }
 
   function simulateButtonClick(el) {
@@ -283,7 +294,7 @@
       toastHost.style.opacity = '1';
       toastHost.style.transform = 'translateY(0)';
     };
-    if (typeof requestAnimationFrame === 'function' && !isTabHidden()) {
+    if (typeof requestAnimationFrame === 'function' && !isBackgroundContext()) {
       requestAnimationFrame(reveal);
     } else {
       reveal();
@@ -423,6 +434,15 @@
           registrationPending = false;
           hasBackgroundSync = true;
           if (Number.isInteger(response.tabId)) tabId = response.tabId;
+          const respSeq = Number.isInteger(response.syncSeq) && response.syncSeq >= 0
+            ? response.syncSeq
+            : null;
+          if (respSeq !== null && respSeq < lastSyncSeq) {
+            return;
+          }
+          if (respSeq !== null) {
+            lastSyncSeq = respSeq;
+          }
           if (typeof response.windowFocused === 'boolean') lastWindowFocused = response.windowFocused;
           if (response.settings && typeof response.settings === 'object') {
             settings = sanitizeSettings(response.settings);
@@ -472,9 +492,19 @@
 
     const people = matcher.findPeoplePanelButton(document, {
       window,
-      allowZeroOpacity: isTabHidden()
+      allowZeroOpacity: isBackgroundContext()
     });
-    if (!people || people.isExpanded) return false;
+    if (!people) return false;
+    if (people.isExpanded) {
+      keepOpenAttempted = false;
+      return false;
+    }
+
+    if (reason === 'keep_open' && people.stateKnown === false && keepOpenAttempted) {
+      // Panel state is ambiguous (no aria-expanded/pressed/controls and no detected drawer);
+      // avoid toggling it closed and open repeatedly.
+      return false;
+    }
 
     if (reason === 'waiting' && !people.hasWaitingBadge) {
       if (!matcher.hasWaitingAnnouncement(document, { window })) {
@@ -483,6 +513,9 @@
     }
 
     lastPeopleClickAt = now;
+    if (reason === 'keep_open' && people.stateKnown === false) {
+      keepOpenAttempted = true;
+    }
     try {
       simulateButtonClick(people.button);
     } catch (err) {
@@ -506,7 +539,7 @@
   function flushQueuedActionIfDue(forceNow) {
     if (!queuedAction || contextInvalidated) return false;
     const elapsed = Date.now() - queuedAction.queuedAt;
-    if (forceNow || isTabHidden() || elapsed >= queuedAction.targetDelayMs) {
+    if (forceNow || isBackgroundContext() || elapsed >= queuedAction.targetDelayMs) {
       actionTimer = clearTimer(actionTimer);
       executeQueuedAction();
       return true;
@@ -542,7 +575,7 @@
     return (
       btn &&
       btn.isConnected !== false &&
-      matcher.isVisibleElement(btn, window, { allowZeroOpacity: isTabHidden() }) &&
+      matcher.isVisibleElement(btn, window, { allowZeroOpacity: isBackgroundContext() }) &&
       matcher.classifyButton(btn, labels, {
         document,
         autoOpenViewAll: settings.autoOpenViewAll
@@ -613,7 +646,7 @@
     }
 
     const labels = matcher.buildLabelSets(settings.customLabels);
-    if (!matcher.isVisibleElement(action.button, window, { allowZeroOpacity: isTabHidden() })) {
+    if (!matcher.isVisibleElement(action.button, window, { allowZeroOpacity: isBackgroundContext() })) {
       scheduleScan();
       return;
     }
@@ -645,7 +678,7 @@
     if (action.kind === 'viewAll') {
       safeSendMessage(MESSAGE_TYPES.REPORT_VIEW_ALL, {});
       showToast('Opening waiting list', 'info');
-      if (isTabHidden()) {
+      if (isBackgroundContext()) {
         scheduleScanImmediate();
       } else {
         setTimeout(scheduleScan, 350);
@@ -703,12 +736,12 @@
       }
       if (queuedAction) return;
 
-      const hidden = isTabHidden();
+      const inBackground = isBackgroundContext();
       const actions = matcher.findAdmitActions(document, {
         window,
         customLabels: settings.customLabels,
         autoOpenViewAll: settings.autoOpenViewAll,
-        allowZeroOpacity: hidden,
+        allowZeroOpacity: inBackground,
         includeFallback: true
       });
 
@@ -716,8 +749,8 @@
       if (next) {
         clearUiWarningTimer();
         reportDiag(DIAG_EVENTS.WAITING_DETECTED, 'Waiting participant detected');
-        // Bypass Chrome background-tab timer throttling when hidden so admissions do not stall.
-        const delay = hidden
+        // Bypass Chrome background/unfocused timer throttling so admissions do not stall.
+        const delay = inBackground
           ? 0
           : next.kind === 'viewAll'
             ? Math.min(settings.delayMs, 300)
@@ -771,7 +804,7 @@
               window,
               customLabels: settings.customLabels,
               autoOpenViewAll: settings.autoOpenViewAll,
-              allowZeroOpacity: isTabHidden()
+              allowZeroOpacity: isBackgroundContext()
             });
             if (retry.length === 0 && matcher.hasWaitingAnnouncement(document, { window })) {
               reportTabStatus(
@@ -838,6 +871,8 @@
       lastReportedState = null;
       lastReportedNote = '';
       lastPeopleClickAt = 0;
+      keepOpenAttempted = false;
+      lastSyncSeq = 0;
       ensureObserverHealthy('route_change');
       registerWithBackground('route_change');
       syncAutomationState();
@@ -887,6 +922,7 @@
 
   function onMutations(mutations) {
     if (!stateReady || !tabEnabled || contextInvalidated) return;
+    let shouldCheckConfirmations = false;
     for (let i = 0; i < mutations.length; i += 1) {
       const m = mutations[i];
       if (isIgnoredNoiseMutation(m)) continue;
@@ -896,8 +932,18 @@
         m.type === 'characterData'
       ) {
         scheduleScan();
-        break;
+        return;
       }
+      if (
+        confirmingActions.size > 0 &&
+        m.removedNodes &&
+        m.removedNodes.length > 0
+      ) {
+        shouldCheckConfirmations = true;
+      }
+    }
+    if (shouldCheckConfirmations) {
+      checkPendingConfirmations(false);
     }
   }
 
@@ -967,7 +1013,7 @@
       registerWithBackground('visibility');
     }
     if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
-      flushQueuedActionIfDue(isTabHidden());
+      flushQueuedActionIfDue(isBackgroundContext());
       scheduleScanImmediate();
     }
   }
@@ -1013,7 +1059,9 @@
     if (contextInvalidated) return;
     lastWindowFocused = false;
     if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
-      flushQueuedActionIfDue(false);
+      if (!flushQueuedActionIfDue(true)) {
+        scheduleScanImmediate();
+      }
     }
   }
 
@@ -1031,6 +1079,7 @@
         tabId,
         isMeetPage: isMeetingPath(location.pathname),
         tabEnabled,
+        syncSeq: lastSyncSeq,
         observerActive: isObserverActive(),
         visibilityState: getVisibilityState(),
         windowFocused: isDocumentFocused(),
@@ -1043,9 +1092,18 @@
 
     if (message.type === MESSAGE_TYPES.SYNC_TAB_STATE) {
       const p = message.payload && typeof message.payload === 'object' ? message.payload : {};
+      checkRouteChange();
+
+      const incomingSeq = Number.isInteger(p.syncSeq) && p.syncSeq >= 0 ? p.syncSeq : null;
+      if (incomingSeq !== null && incomingSeq < lastSyncSeq) {
+        sendResponse({ ok: true, stale: true, syncSeq: lastSyncSeq });
+        return false;
+      }
+
       hasBackgroundSync = true;
       registrationPending = false;
       if (Number.isInteger(p.tabId)) tabId = p.tabId;
+      if (incomingSeq !== null) lastSyncSeq = incomingSeq;
       if (typeof p.windowFocused === 'boolean') lastWindowFocused = p.windowFocused;
       if (p.settings && typeof p.settings === 'object') {
         settings = sanitizeSettings(p.settings);
@@ -1056,16 +1114,16 @@
         tabEnabled = p.enabled;
       }
       stateReady = true;
-      checkRouteChange();
       if (!tabEnabled) {
         cancelPendingWork();
         reportTabStatus(TAB_STATES.PAUSED, 'Automation is paused', false);
       } else if (!wasEnabled && tabEnabled) {
         syncAutomationState();
       } else {
+        ensureObserverHealthy('sync');
         scheduleScanImmediate();
       }
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, stale: false, syncSeq: lastSyncSeq });
       return false;
     }
 

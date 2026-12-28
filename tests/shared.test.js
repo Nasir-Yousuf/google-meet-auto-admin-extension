@@ -18,8 +18,12 @@ test('sanitizeSettings applies defaults for invalid inputs', () => {
   assert.equal(s.delayMs, 400);
   assert.equal(s.showToast, true);
   assert.equal(s.autoOpenViewAll, true);
+  assert.equal(s.keepPeoplePanelOpen, true);
   assert.equal(s.theme, 'system');
   assert.deepEqual(s.customLabels.admit, ['admitir', 'স্বীকার']);
+
+  const explicitOff = shared.sanitizeSettings({ keepPeoplePanelOpen: false });
+  assert.equal(explicitOff.keepPeoplePanelOpen, false);
 });
 
 test('sanitizeCustomLabelsWithFeedback reports warnings clearly', () => {
@@ -189,4 +193,13 @@ test('validates new v1.3.0 messages and strips private fields from diagLog and t
   assert.equal(shared.isMeetRoomUrl('https://meet.google.com/abc-defg-hij'), true);
   assert.equal(shared.isMeetRoomUrl('https://meet.google.com/landing'), false);
   assert.equal(shared.isMeetRoomUrl('https://example.com/abc-defg-hij'), false);
+  assert.deepEqual(
+    shared.validateMessagePayload({ type: 'SYNC_TAB_STATE', payload: { tabId: 12, enabled: false, syncSeq: 7 } }),
+    { ok: true, type: 'SYNC_TAB_STATE', payload: { tabId: 12, enabled: false, syncSeq: 7 } }
+  );
+  assert.equal(
+    shared.validateMessagePayload({ type: 'SYNC_TAB_STATE', payload: { tabId: 12, enabled: false, syncSeq: -3 } }).payload.syncSeq,
+    undefined
+  );
+  assert.equal(session.tabsById['12'].syncSeq, 0);
 });

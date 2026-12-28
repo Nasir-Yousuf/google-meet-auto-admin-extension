@@ -27,7 +27,7 @@
   const PEOPLE_BUTTON_RE = /\b(people|show everyone|participants?)\b/i;
   const PEOPLE_WAITING_RE =
     /\b(waiting|asking|knock(?:ing)?|requests?|admit|wants?\s+to\s+join|join\s+requests?|in\s+(?:the\s+)?lobby|lobby|people\s+waiting)\b/i;
-  const PEOPLE_BLOCKED_RE = /\b(settings|host|remove|mute|pin|chat|activities|tools|layout|effects|captions|present|share|leave|record|more options)\b/i;
+  const PEOPLE_BLOCKED_RE = /\b(settings|host\s+controls?|host\s+tools?|host\s+management|remove|mute|pin|chat|activities|tools|layout|effects|captions|present|share|leave|record|more options)\b/i;
 
   const DENY_SIBLING_RE = /\b(deny|decline|reject|dismiss|ignore)\b/i;
   const PANEL_ROLE_RE = /^(dialog|alertdialog|alert|complementary|aside|region)$/i;
@@ -235,10 +235,47 @@
     };
   }
 
+  const COUNT_SUFFIX_RE = /^(?:\s*\(\s*[1-9]\d{0,2}\s*\)|\s+[1-9]\d{0,2})$/;
+  const SMALL_POSITIVE_INT_RE = /^[1-9]\d{0,2}$/;
+  const WAITING_BADGE_CLASS_RE = /(waiting|pending|lobby|knock|request|admit|notif|unread|alert)/i;
+  const PARTICIPANT_COUNT_RE =
+    /\b(participants?|members?|active|total|in[\s-]?call|present|attendees?|joined|everyone|in\s+meeting)\b/i;
+  const PARTICIPANT_COUNT_CLASS_RE = /(participant|member|people|everyone|total|active|in-?call|attendee)/i;
+  const PEOPLE_PANEL_TITLE_RE = /\b(people|show everyone|participants?)\b/i;
+  const NON_PEOPLE_PANEL_RE = /\b(chat|activities|tools|settings|host\s+controls?|effects|captions|info|details|whiteboard|polls?|q&a)\b/i;
+  const PEOPLE_PANEL_HEADING_RE = /^(people|participants?|show everyone|in call|waiting to join)$/i;
+
   function matchesExact(signals, labelSet) {
     if (signals.cleanText && labelSet.has(signals.cleanText)) return true;
     for (let i = 0; i < signals.accessibleLabels.length; i += 1) {
       if (labelSet.has(signals.accessibleLabels[i])) return true;
+    }
+    return false;
+  }
+
+  function matchesCountVariant(text, labelSet, forbidSet) {
+    if (!text) return false;
+    if (forbidSet && forbidSet.has(text)) return false;
+    for (const base of labelSet) {
+      if (text.startsWith(base)) {
+        const rest = text.slice(base.length);
+        if (COUNT_SUFFIX_RE.test(rest)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function matchesExactOrCount(signals, labelSet, forbidSet) {
+    if (matchesExact(signals, labelSet)) return true;
+    if (signals.cleanText && matchesCountVariant(signals.cleanText, labelSet, forbidSet)) {
+      return true;
+    }
+    for (let i = 0; i < signals.accessibleLabels.length; i += 1) {
+      if (matchesCountVariant(signals.accessibleLabels[i], labelSet, forbidSet)) {
+        return true;
+      }
     }
     return false;
   }
@@ -249,7 +286,11 @@
       if (forbidSet && forbidSet.has(lbl)) continue;
       for (const prefix of labelSet) {
         if (lbl.startsWith(prefix + ' ')) {
-          if (signals.cleanText.length === 0 || labelSet.has(signals.cleanText)) {
+          if (
+            signals.cleanText.length === 0 ||
+            labelSet.has(signals.cleanText) ||
+            matchesCountVariant(signals.cleanText, labelSet, forbidSet)
+          ) {
             return true;
           }
         }
@@ -410,7 +451,7 @@
     }
 
     if (
-      matchesExact(signals, labels.admitAll) ||
+      matchesExactOrCount(signals, labels.admitAll, null) ||
       matchesPrefixLabel(signals, labels.admitAll, null)
     ) {
       if (hasAdmissionInterfaceContext(el, labels, 'admitAll', signals)) {
@@ -420,7 +461,7 @@
     }
 
     if (
-      matchesExact(signals, labels.admit) ||
+      matchesExactOrCount(signals, labels.admit, labels.admitAll) ||
       matchesPrefixLabel(signals, labels.admit, labels.admitAll)
     ) {
       if (hasAdmissionInterfaceContext(el, labels, 'admit', signals)) {
@@ -459,7 +500,7 @@
     return best;
   }
 
-  function estimateAdmitAllCount(admitAllButton, individualMatches) {
+  function estimateAdmitAllCount(admitAllButton, individualMatches, labels) {
     let container = admitAllButton.parentElement;
     let depth = 0;
     while (container && depth < 5) {
@@ -475,6 +516,27 @@
       depth += 1;
     }
 
+    const buttonLabels = [
+      normalizeText(collectVisibleText(admitAllButton)),
+      normalizeText(typeof admitAllButton.getAttribute === 'function' ? admitAllButton.getAttribute('aria-label') || '' : ''),
+      normalizeText(typeof admitAllButton.getAttribute === 'function' ? admitAllButton.getAttribute('title') || '' : ''),
+      normalizeText(typeof admitAllButton.getAttribute === 'function' ? admitAllButton.getAttribute('data-tooltip') || '' : '')
+    ].filter(Boolean);
+
+    const admitAllBases = labels && labels.admitAll ? labels.admitAll : BUILTIN_LABELS.admitAll;
+    for (let i = 0; i < buttonLabels.length; i += 1) {
+      const candidate = buttonLabels[i];
+      for (const base of admitAllBases) {
+        if (candidate.startsWith(base)) {
+          const restMatch = candidate.slice(base.length).match(/^(?:\s*\(\s*(\d{1,3})\s*\)|\s+(\d{1,3}))$/);
+          if (restMatch) {
+            const parsed = parseInt(restMatch[1] || restMatch[2], 10);
+            if (parsed > 0 && parsed <= 1000) return parsed;
+          }
+        }
+      }
+    }
+
     const context = findNearbyContextText(admitAllButton, 600, 5);
     const othersMatch = context.match(
       /\band\s+(\d+)\s+others?\s+(?:want|asking|waiting)\s+to\s+join/i
@@ -488,7 +550,8 @@
       /(\d+)\s+(?:people|participants?|guests?|users?|requests?)\s+(?:want|asking|waiting|requested?)\s+to\s+join/i,
       /waiting\s+to\s+(?:join|be\s+admitted)\s*\((\d+)\)/i,
       /(\d+)\s+waiting\s+to\s+(?:join|be\s+admitted)/i,
-      /admit\s+all\s*\((\d+)\)/i
+      /admit\s+all\s*\((\d+)\)/i,
+      /admit\s+all\s+(\d+)\b/i
     ];
     for (let i = 0; i < patterns.length; i += 1) {
       const match = context.match(patterns[i]);
@@ -535,7 +598,7 @@
     const mappedAdmitAll = admitAllMatches.map((match) => ({
       kind: 'admitAll',
       button: match.button,
-      count: estimateAdmitAllCount(match.button, admitMatches),
+      count: estimateAdmitAllCount(match.button, admitMatches, labels),
       container: findAdmissionContainer(match.button)
     }));
 
@@ -591,16 +654,162 @@
     return false;
   }
 
-  function hasChildWaitingBadge(el) {
+  function isLeafElement(node) {
+    if (!node || !node.childNodes) return true;
+    for (let i = 0; i < node.childNodes.length; i += 1) {
+      if (node.childNodes[i].nodeType === 1) return false;
+    }
+    return true;
+  }
+
+  function hasWaitingBadgeAncestor(node, stopAt) {
+    let cur = node ? node.parentElement : null;
+    let depth = 0;
+    while (cur && cur !== stopAt && depth < 6) {
+      if (typeof cur.getAttribute === 'function') {
+        const cls = cur.getAttribute('class') || '';
+        if (WAITING_BADGE_CLASS_RE.test(cls)) return true;
+        if (
+          cur.hasAttribute('data-waiting-badge') ||
+          cur.hasAttribute('data-waiting-count') ||
+          cur.hasAttribute('data-pending-count') ||
+          cur.hasAttribute('data-lobby-count')
+        ) {
+          return true;
+        }
+        const aria = normalizeText(cur.getAttribute('aria-label') || '');
+        if (aria && PEOPLE_WAITING_RE.test(aria)) return true;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  function isPositiveBadgeAttr(value) {
+    const norm = normalizeText(value);
+    if (!norm || norm === '0' || norm === 'false' || norm === 'none' || norm === 'null' || norm === 'undefined') {
+      return false;
+    }
+    return SMALL_POSITIVE_INT_RE.test(norm) || norm === 'true' || PEOPLE_WAITING_RE.test(norm);
+  }
+
+  function hasChildWaitingBadge(el, view) {
     if (!el || typeof el.querySelectorAll !== 'function') return false;
-    const candidates = el.querySelectorAll('[data-badge], [aria-label]');
+    const candidates = el.querySelectorAll(
+      '[data-badge], [data-waiting-count], [data-pending-count], [data-lobby-count], [data-count], [aria-label], [role="status"], [aria-live], span, sup, div, b, strong, em'
+    );
     for (let i = 0; i < candidates.length; i += 1) {
       const node = candidates[i];
-      if (typeof node.getAttribute === 'function') {
-        const badgeVal = normalizeText(node.getAttribute('data-badge') || '');
-        if (badgeVal && badgeVal !== '0') return true;
-        const aria = normalizeText(node.getAttribute('aria-label') || '');
-        if (PEOPLE_WAITING_RE.test(aria)) return true;
+      if (!node || isIconNode(node)) continue;
+      if (isHiddenByStyleOrAttr(node, view || global, true, false)) continue;
+
+      const hasGetAttr = typeof node.getAttribute === 'function';
+      const cls = hasGetAttr ? node.getAttribute('class') || '' : '';
+      const role = hasGetAttr ? (node.getAttribute('role') || '').toLowerCase() : '';
+      const hasLiveAttr =
+        hasGetAttr &&
+        typeof node.hasAttribute === 'function' &&
+        node.hasAttribute('aria-live') &&
+        (node.getAttribute('aria-live') || '').toLowerCase() !== 'off';
+      const aria = hasGetAttr ? normalizeText(node.getAttribute('aria-label') || '') : '';
+      const title = hasGetAttr ? normalizeText(node.getAttribute('title') || '') : '';
+      const tooltip = hasGetAttr ? normalizeText(node.getAttribute('data-tooltip') || '') : '';
+      const metaText = [aria, title, tooltip].filter(Boolean).join(' ');
+
+      const hasWaitingMeta = Boolean(metaText && PEOPLE_WAITING_RE.test(metaText));
+      const hasWaitingClass = WAITING_BADGE_CLASS_RE.test(cls) || hasWaitingBadgeAncestor(node, el);
+
+      // Explicitly ignore generic in-call participant counts unless paired with waiting evidence.
+      if (
+        !hasWaitingMeta &&
+        !hasWaitingClass &&
+        ((metaText && PARTICIPANT_COUNT_RE.test(metaText)) || PARTICIPANT_COUNT_CLASS_RE.test(cls))
+      ) {
+        continue;
+      }
+
+      if (hasGetAttr) {
+        // Explicit waiting-related accessible label.
+        if (hasWaitingMeta) return true;
+
+        // Explicit waiting-specific badge count attributes.
+        for (const attrName of ['data-waiting-count', 'data-pending-count', 'data-lobby-count']) {
+          const val = normalizeText(node.getAttribute(attrName) || '');
+          if (val && SMALL_POSITIVE_INT_RE.test(val)) return true;
+        }
+
+        // Recognized generic badge attribute (rejects "false", "0", "none", etc.).
+        const badgeVal = node.getAttribute('data-badge');
+        if (badgeVal !== null && isPositiveBadgeAttr(badgeVal)) return true;
+
+        // Generic data-count requires supporting waiting evidence or status role.
+        const countVal = normalizeText(node.getAttribute('data-count') || '');
+        if (countVal && SMALL_POSITIVE_INT_RE.test(countVal) && (hasWaitingClass || role === 'status' || hasLiveAttr)) {
+          return true;
+        }
+      }
+
+      if (!isLeafElement(node)) continue;
+      const text = normalizeText(node.textContent || '');
+      if (!text || !SMALL_POSITIVE_INT_RE.test(text)) continue;
+
+      // Require strong waiting-indicator evidence before treating a numeric leaf as waiting.
+      if (hasWaitingClass || role === 'status' || hasLiveAttr) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasOpenPeoplePanel(rootDoc, options) {
+    const doc = rootDoc || global.document;
+    if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+    const opts = options || {};
+    const view = opts.window || doc.defaultView || global;
+    const visOpts = { allowZeroOpacity: Boolean(opts.allowZeroOpacity) };
+
+    const panels = doc.querySelectorAll(
+      '[role="complementary"], aside, [role="region"], [role="dialog"], [role="alertdialog"]'
+    );
+    for (let i = 0; i < panels.length; i += 1) {
+      const panel = panels[i];
+      if (!panel || isInsideIgnoredContainer(panel)) continue;
+      if (!isVisibleElement(panel, view, visOpts)) continue;
+
+      const ariaLabel = normalizeText(
+        typeof panel.getAttribute === 'function' ? panel.getAttribute('aria-label') || '' : ''
+      );
+      const labelledBy = getLabelledByText(panel, doc);
+      const panelLabel = [ariaLabel, labelledBy].filter(Boolean).join(' ');
+
+      if (panelLabel) {
+        if (NON_PEOPLE_PANEL_RE.test(panelLabel) && !PEOPLE_PANEL_TITLE_RE.test(panelLabel)) {
+          continue;
+        }
+        if (PEOPLE_PANEL_TITLE_RE.test(panelLabel)) {
+          return true;
+        }
+      }
+
+      // Only inspect headings on drawer-like containers to avoid matching floating join toasts.
+      const tag = (panel.tagName || '').toUpperCase();
+      const role = typeof panel.getAttribute === 'function'
+        ? (panel.getAttribute('role') || '').toLowerCase()
+        : '';
+      const isDrawerRole =
+        tag === 'ASIDE' || role === 'complementary' || role === 'region';
+      if (!isDrawerRole || typeof panel.querySelectorAll !== 'function') continue;
+
+      if (panelLabel && NON_PEOPLE_PANEL_RE.test(panelLabel)) continue;
+      const headings = panel.querySelectorAll('h1, h2, h3, [role="heading"]');
+      for (let j = 0; j < headings.length; j += 1) {
+        const heading = headings[j];
+        if (!heading || !isVisibleElement(heading, view, visOpts)) continue;
+        const hText = normalizeText(collectVisibleText(heading));
+        if (hText && PEOPLE_PANEL_HEADING_RE.test(hText)) {
+          return true;
+        }
       }
     }
     return false;
@@ -627,14 +836,16 @@
     if (!doc || typeof doc.querySelectorAll !== 'function') return null;
     const opts = options || {};
     const view = opts.window || doc.defaultView || global;
+    const allowZeroOpacity = Boolean(opts.allowZeroOpacity);
     const buttons = doc.querySelectorAll('button, [role="button"]');
+    const panelOpenInDom = hasOpenPeoplePanel(doc, { window: view, allowZeroOpacity });
 
     for (let i = 0; i < buttons.length; i += 1) {
       const button = buttons[i];
       if (isDisabledButton(button) || isInsideIgnoredContainer(button) || isInsideDialogOrMenu(button)) {
         continue;
       }
-      if (!isVisibleElement(button, view, { allowZeroOpacity: Boolean(opts.allowZeroOpacity) })) {
+      if (!isVisibleElement(button, view, { allowZeroOpacity })) {
         continue;
       }
       const signals = getButtonSignals(button, doc);
@@ -644,19 +855,49 @@
       if (!PEOPLE_BUTTON_RE.test(combined)) continue;
       if (PEOPLE_BLOCKED_RE.test(combined)) continue;
 
-      const expanded =
-        typeof button.getAttribute === 'function' ? button.getAttribute('aria-expanded') : null;
-      if (expanded && expanded.toLowerCase() === 'true') {
-        return { button, isExpanded: true, hasWaitingBadge: false };
+      const hasGetAttr = typeof button.getAttribute === 'function';
+      const expanded = hasGetAttr ? button.getAttribute('aria-expanded') : null;
+      const pressed = hasGetAttr ? button.getAttribute('aria-pressed') : null;
+      const panelOpenAttr = hasGetAttr ? button.getAttribute('data-panel-open') : null;
+      const selectedAttr = hasGetAttr ? button.getAttribute('aria-selected') : null;
+      const controlsId = hasGetAttr ? (button.getAttribute('aria-controls') || '').trim() : '';
+
+      let controlledPanelOpen = false;
+      let hasControlsTarget = false;
+      if (controlsId && typeof doc.getElementById === 'function') {
+        const target = doc.getElementById(controlsId);
+        if (target) {
+          hasControlsTarget = true;
+          controlledPanelOpen = isVisibleElement(target, view, { allowZeroOpacity });
+        }
       }
+
+      if (
+        panelOpenInDom ||
+        controlledPanelOpen ||
+        (expanded && expanded.toLowerCase() === 'true') ||
+        (pressed && pressed.toLowerCase() === 'true') ||
+        (panelOpenAttr && panelOpenAttr.toLowerCase() === 'true') ||
+        (selectedAttr && selectedAttr.toLowerCase() === 'true')
+      ) {
+        return { button, isExpanded: true, stateKnown: true, hasWaitingBadge: false };
+      }
+
+      const stateKnown = Boolean(
+        (expanded !== null && expanded !== '') ||
+        (pressed !== null && pressed !== '') ||
+        (panelOpenAttr !== null && panelOpenAttr !== '') ||
+        (selectedAttr !== null && selectedAttr !== '') ||
+        hasControlsTarget
+      );
 
       const rawFullText = normalizeText(button.innerText || button.textContent || '');
       const hasWaitingBadge =
         PEOPLE_WAITING_RE.test(combined) ||
         PEOPLE_WAITING_RE.test(rawFullText) ||
-        hasChildWaitingBadge(button);
+        hasChildWaitingBadge(button, view);
 
-      return { button, isExpanded: false, hasWaitingBadge };
+      return { button, isExpanded: false, stateKnown, hasWaitingBadge };
     }
 
     return null;
@@ -675,6 +916,7 @@
     classifyButton,
     findAdmitActions,
     hasWaitingAnnouncement,
+    hasOpenPeoplePanel,
     findPeoplePanelButton,
     detectUnrecognizedJoinPrompt,
     isMeetingPath: shared.isMeetingPath

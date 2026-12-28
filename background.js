@@ -212,11 +212,18 @@ function ensureTabRecord(session, tabId, now) {
     discarded: false,
     sessionActions: 0,
     sessionConfirmed: 0,
+    syncSeq: 0,
     note: '',
     updatedAt: now
   });
   session.tabsById[key] = created;
   return created;
+}
+
+function bumpTabSyncSeq(rec) {
+  const prev = Number.isInteger(rec && rec.syncSeq) && rec.syncSeq >= 0 ? rec.syncSeq : 0;
+  rec.syncSeq = prev + 1;
+  return rec.syncSeq;
 }
 
 function sendTabMessage(tabId, message) {
@@ -320,15 +327,53 @@ function isMissingReceiverError(errorText) {
 async function pushSyncToTab(tabId, settings, rec) {
   if (!Number.isInteger(tabId) || tabId < 0) return { ok: false };
   const effectiveEnabled = getEffectiveEnabled(rec, settings);
+  const syncSeq = Number.isInteger(rec && rec.syncSeq) && rec.syncSeq >= 0 ? rec.syncSeq : undefined;
   return sendTabMessage(tabId, {
     type: MESSAGE_TYPES.SYNC_TAB_STATE,
     payload: {
       tabId,
       enabled: effectiveEnabled,
       settings,
+      ...(syncSeq !== undefined ? { syncSeq } : {}),
       ...(typeof (rec && rec.windowFocused) === 'boolean' ? { windowFocused: rec.windowFocused } : {})
     }
   });
+}
+
+async function sendScanNowIfEligible(tabId, options) {
+  if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, skipped: 'invalid_tab' };
+  const opts = options || {};
+
+  // Always re-read latest storage state outside the lock so stale callers never scan a disabled tab.
+  const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+  const rec = session.tabsById[String(tabId)];
+  if (!rec || !rec.isMeetPage) return { ok: false, skipped: 'not_meet' };
+  if (rec.discarded) return { ok: false, skipped: 'discarded' };
+  if (!rec.connected) return { ok: false, skipped: 'disconnected' };
+  if (!getEffectiveEnabled(rec, settings)) return { ok: false, skipped: 'disabled' };
+  if (Number.isInteger(opts.expectedSeq) && rec.syncSeq > opts.expectedSeq) {
+    return { ok: false, skipped: 'superseded' };
+  }
+
+  if (opts.verifyLiveTab) {
+    const liveTab = await getTabById(tabId);
+    if (!liveTab || liveTab.discarded || !isMeetRoomUrl(liveTab.url || '')) {
+      return { ok: false, skipped: 'tab_ineligible' };
+    }
+  }
+
+  return sendTabMessage(tabId, {
+    type: MESSAGE_TYPES.SCAN_NOW,
+    payload: {}
+  });
+}
+
+function shouldSendFollowUpScan(reason, syncRes, scanNowOpt) {
+  if (scanNowOpt === false) return false;
+  if (syncRes && syncRes.stale === true) return false;
+  if (!syncRes || syncRes.ok !== true) return true;
+  // SYNC_TAB_STATE already schedules an immediate scan; only send explicit SCAN_NOW on recovery/alarm/manual checks.
+  return reason === 'alarm' || reason === 'manual_recover';
 }
 
 async function ensureContentScriptReady(tabId, options) {
@@ -420,12 +465,16 @@ async function ensureContentScriptReady(tabId, options) {
         if (wasDisconnected) {
           appendDiag(session, DIAG_EVENTS.CONTENT_CONNECTED, 'Content script connected', tabId, now, 10000);
         }
+        bumpTabSyncSeq(rec);
         await writeSessionState(session);
-        return { settings, rec, enabled };
+        return { settings, rec: { ...rec }, enabled };
       });
 
       applyBadge(syncInfo.enabled, tabId);
-      await pushSyncToTab(tabId, syncInfo.settings, syncInfo.rec);
+      const syncRes = await pushSyncToTab(tabId, syncInfo.settings, syncInfo.rec);
+      if (syncInfo.enabled && !syncInfo.rec.discarded && shouldSendFollowUpScan(opts.reason, syncRes, opts.scanNow)) {
+        await sendScanNowIfEligible(tabId, { expectedSeq: syncInfo.rec.syncSeq });
+      }
       return { ok: true, recovered: false, enabled: syncInfo.enabled };
     }
 
@@ -464,13 +513,17 @@ async function ensureContentScriptReady(tabId, options) {
       rec.discarded = false;
       rec.lastHeartbeatAt = now;
       rec.updatedAt = now;
+      bumpTabSyncSeq(rec);
       appendDiag(session, DIAG_EVENTS.CONTENT_INJECTED, 'Content script injected (recovery)', tabId, now, 5000);
       await writeSessionState(session);
-      return { settings, rec, enabled: getEffectiveEnabled(rec, settings) };
+      return { settings, rec: { ...rec }, enabled: getEffectiveEnabled(rec, settings) };
     });
 
     applyBadge(syncInfo.enabled, tabId);
-    await pushSyncToTab(tabId, syncInfo.settings, syncInfo.rec);
+    const syncRes = await pushSyncToTab(tabId, syncInfo.settings, syncInfo.rec);
+    if (syncInfo.enabled && !syncInfo.rec.discarded && shouldSendFollowUpScan(opts.reason, syncRes, opts.scanNow)) {
+      await sendScanNowIfEligible(tabId, { expectedSeq: syncInfo.rec.syncSeq });
+    }
     return { ok: true, recovered: true, enabled: syncInfo.enabled };
   } finally {
     recoveringTabs.delete(tabId);
@@ -549,8 +602,24 @@ async function discoverAndReconcileTabs(reason) {
 
 function ensureReconcileAlarm() {
   if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
+  const createAlarm = () => {
+    try {
+      chrome.alarms.create(RECONCILE_ALARM, { periodInMinutes: RECONCILE_PERIOD_MINUTES });
+    } catch {
+      // Ignore alarm registration errors on restricted runtimes.
+    }
+  };
   try {
-    chrome.alarms.create(RECONCILE_ALARM, { periodInMinutes: RECONCILE_PERIOD_MINUTES });
+    if (typeof chrome.alarms.get === 'function') {
+      chrome.alarms.get(RECONCILE_ALARM, (existing) => {
+        if (chrome.runtime && chrome.runtime.lastError) return;
+        if (!existing) {
+          createAlarm();
+        }
+      });
+      return;
+    }
+    createAlarm();
   } catch {
     // Ignore alarm registration errors on restricted runtimes.
   }
@@ -670,6 +739,7 @@ async function handleMessage(type, payload, sender) {
         appendDiag(session, DIAG_EVENTS.OBSERVER_INITIALIZED, 'DOM observer initialized', tabId, now, 5000);
       }
 
+      const syncSeq = bumpTabSyncSeq(rec);
       await writeSessionState(session);
       applyBadge(effectiveEnabled, tabId);
       return {
@@ -677,7 +747,8 @@ async function handleMessage(type, payload, sender) {
         tabId,
         enabled: effectiveEnabled,
         settings,
-        windowFocused: rec.windowFocused
+        windowFocused: rec.windowFocused,
+        syncSeq
       };
     }
 
@@ -695,6 +766,7 @@ async function handleMessage(type, payload, sender) {
       rec.state = payload.enabled ? TAB_STATES.WAITING : TAB_STATES.PAUSED;
       rec.note = payload.enabled ? 'Waiting for participants' : 'Automation is paused';
       rec.updatedAt = now;
+      bumpTabSyncSeq(rec);
 
       const localUpdates = {};
       if (prevEnabled !== payload.enabled) {
@@ -782,6 +854,8 @@ async function handleMessage(type, payload, sender) {
           sessionChanged = true;
         }
         if (!rec.discarded) {
+          bumpTabSyncSeq(rec);
+          sessionChanged = true;
           syncTargets.push({ tabId: targetId, settings: nextSettings, rec: { ...rec } });
         }
       }
@@ -1262,32 +1336,65 @@ if (chrome.tabs && chrome.tabs.onActivated) {
     if (!Number.isInteger(tabId) || tabId < 0) return;
 
     (async () => {
+      const liveTab = await getTabById(tabId);
+      if (!liveTab || !isMeetRoomUrl(liveTab.url || '')) {
+        await withLock(async () => {
+          const session = await readSessionState();
+          const key = String(tabId);
+          if (Object.prototype.hasOwnProperty.call(session.tabsById, key)) {
+            delete session.tabsById[key];
+            await writeSessionState(session);
+            clearTabBadge(tabId);
+          }
+        });
+        return;
+      }
+
+      if (liveTab.discarded) {
+        await ensureContentScriptReady(tabId, { tab: liveTab, reason: 'activated' });
+        return;
+      }
+
       const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
       const rec = session.tabsById[String(tabId)];
       if (rec && rec.isMeetPage) {
         applyBadge(getEffectiveEnabled(rec, settings), tabId);
         if (rec.discarded || !rec.connected || !rec.observerActive) {
-          await ensureContentScriptReady(tabId, { reason: 'activated' });
+          await ensureContentScriptReady(tabId, { tab: liveTab, reason: 'activated' });
+        } else {
+          await sendScanNowIfEligible(tabId, { expectedSeq: rec.syncSeq });
         }
         return;
       }
 
-      const tab = await getTabById(tabId);
-      if (tab && isMeetRoomUrl(tab.url || '')) {
-        await ensureContentScriptReady(tabId, { tab, reason: 'activated' });
-      }
+      await ensureContentScriptReady(tabId, { tab: liveTab, reason: 'activated' });
     })().catch(() => {});
   });
 }
 
 if (chrome.tabs && chrome.tabs.onReplaced) {
   chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    const now = Date.now();
     withLock(async () => {
-      const session = await readSessionState();
+      const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
       const oldKey = String(removedTabId);
-      if (Object.prototype.hasOwnProperty.call(session.tabsById, oldKey)) {
+      const oldRec = Object.prototype.hasOwnProperty.call(session.tabsById, oldKey)
+        ? session.tabsById[oldKey]
+        : null;
+      if (oldRec) {
         delete session.tabsById[oldKey];
+        const migrated = sanitizeTabRecord(addedTabId, {
+          ...oldRec,
+          tabId: addedTabId,
+          connected: false,
+          observerActive: false,
+          updatedAt: now
+        });
+        bumpTabSyncSeq(migrated);
+        session.tabsById[String(addedTabId)] = migrated;
         await writeSessionState(session);
+        clearTabBadge(removedTabId);
+        applyBadge(getEffectiveEnabled(migrated, settings), addedTabId);
       }
     })
       .then(() => ensureContentScriptReady(addedTabId, { reason: 'replaced' }))
@@ -1316,29 +1423,50 @@ if (chrome.windows && chrome.windows.onFocusChanged) {
       const roomTabWindowMap = new Map();
       for (const tab of tabs) {
         if (tab && Number.isInteger(tab.id) && isMeetRoomUrl(tab.url || '')) {
-          roomTabWindowMap.set(tab.id, tab.windowId);
+          roomTabWindowMap.set(tab.id, tab);
         }
       }
       if (roomTabWindowMap.size === 0) return;
 
       const now = Date.now();
-      await withLock(async () => {
-        const session = await readSessionState();
+      const syncTargets = await withLock(async () => {
+        const [{ settings }, session] = await Promise.all([readLocalState(), readSessionState()]);
+        const targets = [];
         let changed = false;
-        for (const [id, tabWinId] of roomTabWindowMap.entries()) {
+        for (const [id, tabObj] of roomTabWindowMap.entries()) {
           const rec = session.tabsById[String(id)];
           if (!rec) continue;
-          const focused = windowId !== WINDOW_ID_NONE && tabWinId === windowId;
+          const focused = windowId !== WINDOW_ID_NONE && tabObj.windowId === windowId;
           if (rec.windowFocused !== focused) {
             rec.windowFocused = focused;
             rec.updatedAt = now;
             changed = true;
+            if (!tabObj.discarded && !rec.discarded && rec.connected) {
+              bumpTabSyncSeq(rec);
+              targets.push({
+                tabId: id,
+                focused,
+                enabled: getEffectiveEnabled(rec, settings),
+                settings,
+                rec: { ...rec }
+              });
+            }
           }
         }
         if (changed) {
           await writeSessionState(session);
         }
+        return targets;
       });
+
+      await Promise.all(
+        syncTargets.map(async (target) => {
+          const syncRes = await pushSyncToTab(target.tabId, target.settings, target.rec);
+          if (!target.focused && target.enabled && !(syncRes && syncRes.stale === true)) {
+            await sendScanNowIfEligible(target.tabId, { expectedSeq: target.rec.syncSeq });
+          }
+        })
+      );
     })().catch(() => {});
   });
 }

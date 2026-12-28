@@ -81,8 +81,8 @@ flowchart LR
 | Situation | Behavior & Limitation |
 |---|---|
 | Active Meet tab | Works normally (honors configured `delayMs`). |
-| Another Chrome tab active | Continues working via unthrottled `MutationObserver` microtasks (`delay = 0` when hidden to avoid `setTimeout` throttling stalls). |
-| VS Code / another desktop app active | Continues working while unfrozen. Turn on **Keep People panel open** so Meet renders waiting entries in the drawer immediately. |
+| Another Chrome tab active | Continues working via unthrottled `MutationObserver` microtasks (`delay = 0` in background or unfocused windows to avoid `setTimeout` throttling stalls). |
+| VS Code / another desktop app active | Continues working while unfrozen using the background execution path (`delay = 0`, fade-in tolerance). **Keep People panel open** defaults to ON for new installs so Meet renders waiting entries in the drawer immediately (existing saved preferences are preserved). |
 | Chrome minimized | Works where Chrome permits. On Windows, Native Window Occlusion pauses `requestAnimationFrame`/paint and may cause Meet itself to delay rendering floating prompts until un-occluded. Keep the window behind another app, or launch Chrome with `--disable-backgrounding-occluded-windows`. |
 | Multiple Meet tabs | Independent per-tab ON/OFF state, stats, and toolbar badges. Closing one tab does not affect others. |
 | Frozen / discarded tab (Memory Saver) | Chrome halts all renderer JS inside frozen/discarded tabs. Add `meet.google.com` to **Always keep these sites active** (`chrome://settings/performance`). Meet Auto Admit detects discarding and recovers automatically when restored. |

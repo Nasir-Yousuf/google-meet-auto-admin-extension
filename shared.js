@@ -107,7 +107,7 @@
     delayMs: 400,
     showToast: true,
     autoOpenViewAll: true,
-    keepPeoplePanelOpen: false,
+    keepPeoplePanelOpen: true,
     theme: 'system',
     customLabels: DEFAULT_CUSTOM_LABELS
   });
@@ -426,6 +426,7 @@
       discarded: Boolean(src.discarded),
       sessionActions,
       sessionConfirmed,
+      syncSeq: sanitizeNonNegativeInt(src.syncSeq, 0),
       lastDomObservationAt: sanitizeTimestamp(src.lastDomObservationAt),
       lastActionAt: sanitizeTimestamp(src.lastActionAt),
       lastActionKind: VALID_ACTION_KINDS.has(src.lastActionKind) ? src.lastActionKind : null,
@@ -608,6 +609,7 @@
         if (Number.isInteger(p.tabId) && p.tabId >= 0) out.tabId = p.tabId;
         if (typeof p.enabled === 'boolean') out.enabled = p.enabled;
         if (typeof p.windowFocused === 'boolean') out.windowFocused = p.windowFocused;
+        if (Number.isInteger(p.syncSeq) && p.syncSeq >= 0) out.syncSeq = p.syncSeq;
         if (p.settings && typeof p.settings === 'object') {
           out.settings = sanitizeSettings(p.settings);
         }
