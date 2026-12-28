@@ -93,15 +93,21 @@ function storageRemove(area, keys) {
   });
 }
 
+function ignorePromiseRejection(maybePromise) {
+  if (maybePromise && typeof maybePromise.catch === 'function') {
+    maybePromise.catch(() => {});
+  }
+}
+
 function applyBadge(enabled, tabId) {
   if (!chrome.action || typeof chrome.action.setBadgeText !== 'function') return;
   const isOn = Boolean(enabled);
   const scope = Number.isInteger(tabId) && tabId >= 0 ? { tabId } : {};
   try {
-    chrome.action.setBadgeText({ ...scope, text: isOn ? 'ON' : 'OFF' });
-    chrome.action.setBadgeBackgroundColor({ ...scope, color: isOn ? '#16a34a' : '#64748b' });
+    ignorePromiseRejection(chrome.action.setBadgeText({ ...scope, text: isOn ? 'ON' : 'OFF' }));
+    ignorePromiseRejection(chrome.action.setBadgeBackgroundColor({ ...scope, color: isOn ? '#16a34a' : '#64748b' }));
     if (typeof chrome.action.setBadgeTextColor === 'function') {
-      chrome.action.setBadgeTextColor({ ...scope, color: '#ffffff' });
+      ignorePromiseRejection(chrome.action.setBadgeTextColor({ ...scope, color: '#ffffff' }));
     }
   } catch {
     // Badge API failure must never break service worker logic.
@@ -112,9 +118,21 @@ function clearTabBadge(tabId) {
   if (!chrome.action || typeof chrome.action.setBadgeText !== 'function') return;
   if (!Number.isInteger(tabId) || tabId < 0) return;
   try {
-    chrome.action.setBadgeText({ tabId, text: '' });
+    ignorePromiseRejection(chrome.action.setBadgeText({ tabId, text: '' }));
   } catch {
-    // Ignore badge cleanup errors on closed tabs.
+    // Ignore badge cleanup errors on closed or replaced tabs.
+  }
+}
+
+function clearRecoverableError(rec) {
+  if (!rec || !rec.lastError) return;
+  const code = rec.lastError.code;
+  if (code === 'inject_failed' || code === 'background_unavailable') {
+    rec.lastError = null;
+    if (rec.state === TAB_STATES.ERROR) {
+      rec.state = TAB_STATES.IDLE;
+      rec.note = '';
+    }
   }
 }
 
@@ -452,6 +470,7 @@ async function ensureContentScriptReady(tabId, options) {
         }
         rec.lastHeartbeatAt = now;
         rec.updatedAt = now;
+        clearRecoverableError(rec);
 
         const enabled = getEffectiveEnabled(rec, settings);
         if (!enabled) {
@@ -490,7 +509,11 @@ async function ensureContentScriptReady(tabId, options) {
         rec.connected = false;
         rec.observerActive = false;
         const friendly = formatFriendlyError(injectRes.error);
-        rec.lastError = { code: friendly.code, message: friendly.message, timestamp: now };
+        rec.lastError = {
+          code: friendly.code === 'unexpected_error' ? 'inject_failed' : friendly.code,
+          message: friendly.message,
+          timestamp: now
+        };
         rec.updatedAt = now;
         appendDiag(
           session,
@@ -713,6 +736,7 @@ async function handleMessage(type, payload, sender) {
       if (payload.lastActionKind) rec.lastActionKind = payload.lastActionKind;
       rec.lastHeartbeatAt = now;
       rec.updatedAt = now;
+      clearRecoverableError(rec);
 
       const effectiveEnabled = getEffectiveEnabled(rec, settings);
       rec.state = effectiveEnabled

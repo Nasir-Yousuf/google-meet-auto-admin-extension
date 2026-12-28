@@ -601,3 +601,87 @@ test('chrome.tabs.onReplaced during tab discard preserves explicit enabled=false
   assert.ok(after.session.tabsById['42'].syncSeq > prevSeq);
   assert.equal(mock._badgesByTab[42].text, 'OFF');
 });
+
+test('swallows async badge Promise rejections on replaced/closed tabs', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 91, windowId: 1, url: 'https://meet.google.com/aaa-bbbb-ccc', active: false, discarded: false }
+    ]
+  });
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    mock.chrome.action.setBadgeText = () => Promise.reject(new Error('No tab with id: 91.'));
+    mock.chrome.action.setBadgeBackgroundColor = () => Promise.reject(new Error('No tab with id: 91.'));
+    mock.chrome.action.setBadgeTextColor = () => Promise.reject(new Error('No tab with id: 91.'));
+    mock._setTabMessageHandler((tabId, msg) => {
+      if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+        return { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'hidden' };
+      }
+      return { ok: true };
+    });
+
+    bootBackground(mock);
+    mock._triggerInstalled();
+    await flushMicrotasks();
+    mock._triggerTabReplaced(92, 91);
+    await flushMicrotasks(12);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('clears transient inject_failed lastError after reconnect while preserving runtime errors', async () => {
+  const mock = createChromeMock({
+    initialTabs: [
+      { id: 61, windowId: 1, url: 'https://meet.google.com/aaa-bbbb-ccc', active: false, discarded: false }
+    ]
+  });
+  let injectOk = false;
+  let pingOk = false;
+  mock.chrome.scripting.executeScript = (_details, cb) => {
+    if (!injectOk) {
+      mock.chrome.runtime.lastError = { message: 'Cannot access contents of url during reload' };
+      cb();
+      mock.chrome.runtime.lastError = null;
+      return;
+    }
+    cb([]);
+  };
+  mock._setTabMessageHandler((tabId, msg) => {
+    if (msg.type === shared.MESSAGE_TYPES.PING_CONTENT) {
+      return pingOk
+        ? { ok: true, isMeetPage: true, observerActive: true, visibilityState: 'visible' }
+        : { __lastError: 'Could not establish connection. Receiving end does not exist.' };
+    }
+    return { ok: true };
+  });
+
+  bootBackground(mock);
+  mock._triggerInstalled();
+  await flushMicrotasks();
+
+  let state = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(state.session.tabsById['61'].lastError.code, 'inject_failed');
+
+  // Recovery succeeds on reload complete -> transient inject_failed clears
+  injectOk = true;
+  pingOk = true;
+  mock._triggerTabUpdated(61, { status: 'complete' }, mock._tabs[0]);
+  await flushMicrotasks();
+  state = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(state.session.tabsById['61'].connected, true);
+  assert.equal(state.session.tabsById['61'].lastError, null);
+
+  // Runtime click_failed error must NOT be cleared on subsequent PING_CONTENT
+  await mock._send(
+    { type: shared.MESSAGE_TYPES.REPORT_ERROR, payload: { code: 'click_failed', message: 'Click threw error' } },
+    61
+  );
+  mock._triggerTabUpdated(61, { status: 'complete' }, mock._tabs[0]);
+  await flushMicrotasks();
+  state = await mock._send({ type: shared.MESSAGE_TYPES.GET_STATE });
+  assert.equal(state.session.tabsById['61'].lastError.code, 'click_failed');
+});

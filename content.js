@@ -36,6 +36,7 @@
   const VIEW_ALL_COOLDOWN_MS = 6000;
   const PEOPLE_PANEL_COOLDOWN_MS = 8000;
   const KEEP_OPEN_COOLDOWN_MS = 10000;
+  const PEOPLE_PANEL_MIN_GAP_MS = 1500;
   const SCAN_THROTTLE_MS = 150;
   const FALLBACK_POLL_MS = 3000;
   const HEARTBEAT_THROTTLE_MS = 15000;
@@ -57,6 +58,7 @@
     'data-tooltip',
     'title',
     'hidden',
+    'inert',
     'disabled',
     'class',
     'style',
@@ -89,9 +91,12 @@
 
   const lastClickedAt = new WeakMap();
   let lastPeopleClickAt = 0;
+  let lastWaitingPeopleClickAt = 0;
+  let lastKeepOpenClickAt = 0;
   let keepOpenAttempted = false;
-  let queuedAction = null; // { id, kind, button, count, container, queuedAt, targetDelayMs }
-  const confirmingActions = new Map(); // actionId -> { id, kind, button, clickedAt, timerId }
+  let ambiguousWaitingAttempted = false;
+  let queuedAction = null; // { id, kind, button, count, container, doc, win, queuedAt, targetDelayMs }
+  const confirmingActions = new Map(); // actionId -> { id, kind, button, doc, win, clickedAt, timerId }
   let scanTimer = null;
   let microScanQueued = false;
   let actionTimer = null;
@@ -99,6 +104,10 @@
   let pollInterval = null;
   let observer = null;
   let observedRoot = null;
+  let pipWindow = null;
+  let pipObserver = null;
+  let pipObservedRoot = null;
+  let pipPageHideListener = null;
   let domReadyListener = null;
 
   let toastHost = null;
@@ -135,6 +144,35 @@
     return TAB_VISIBILITY_STATES.UNKNOWN;
   }
 
+  function getActivePipContext() {
+    try {
+      const pipApi =
+        typeof window !== 'undefined' && window.documentPictureInPicture
+          ? window.documentPictureInPicture
+          : null;
+      const liveWin = pipWindow && !pipWindow.closed
+        ? pipWindow
+        : pipApi && pipApi.window && !pipApi.window.closed
+          ? pipApi.window
+          : null;
+      if (liveWin && liveWin.document && liveWin.document.body) {
+        return { doc: liveWin.document, win: liveWin };
+      }
+    } catch {
+      // Ignore cross-window teardown errors.
+    }
+    return null;
+  }
+
+  function getScanTargets() {
+    const targets = [{ doc: document, win: window }];
+    const pipCtx = getActivePipContext();
+    if (pipCtx && pipCtx.doc !== document) {
+      targets.push(pipCtx);
+    }
+    return targets;
+  }
+
   function isObserverActive() {
     return Boolean(
       observer &&
@@ -145,29 +183,36 @@
     );
   }
 
-  function simulateButtonClick(el) {
+  function simulateButtonClick(el, targetWin) {
     if (!el) return;
+    const view = targetWin || (typeof window !== 'undefined' ? window : undefined);
     if (typeof el.dispatchEvent === 'function') {
       const baseOpts = {
         bubbles: true,
         cancelable: true,
         composed: true,
-        view: typeof window !== 'undefined' ? window : undefined,
+        view,
         button: 0,
         buttons: 1
       };
       try {
-        if (typeof PointerEvent === 'function') {
-          el.dispatchEvent(new PointerEvent('pointerdown', { ...baseOpts, pointerType: 'mouse', isPrimary: true }));
+        const PointerCtor =
+          (view && typeof view.PointerEvent === 'function' && view.PointerEvent) ||
+          (typeof PointerEvent === 'function' ? PointerEvent : null);
+        const MouseCtor =
+          (view && typeof view.MouseEvent === 'function' && view.MouseEvent) ||
+          (typeof MouseEvent === 'function' ? MouseEvent : null);
+        if (PointerCtor) {
+          el.dispatchEvent(new PointerCtor('pointerdown', { ...baseOpts, pointerType: 'mouse', isPrimary: true }));
         }
-        if (typeof MouseEvent === 'function') {
-          el.dispatchEvent(new MouseEvent('mousedown', baseOpts));
+        if (MouseCtor) {
+          el.dispatchEvent(new MouseCtor('mousedown', baseOpts));
         }
-        if (typeof PointerEvent === 'function') {
-          el.dispatchEvent(new PointerEvent('pointerup', { ...baseOpts, buttons: 0, pointerType: 'mouse', isPrimary: true }));
+        if (PointerCtor) {
+          el.dispatchEvent(new PointerCtor('pointerup', { ...baseOpts, buttons: 0, pointerType: 'mouse', isPrimary: true }));
         }
-        if (typeof MouseEvent === 'function') {
-          el.dispatchEvent(new MouseEvent('mouseup', { ...baseOpts, buttons: 0 }));
+        if (MouseCtor) {
+          el.dispatchEvent(new MouseCtor('mouseup', { ...baseOpts, buttons: 0 }));
         }
       } catch {
         // Fall through to el.click() even if synthetic pointer/mouse events are unsupported.
@@ -486,38 +531,74 @@
     uiWarningTimer = clearTimer(uiWarningTimer);
   }
 
-  function tryOpenPeoplePanel(reason, cooldownMs) {
-    const now = Date.now();
-    if (now - lastPeopleClickAt < cooldownMs) return false;
+  function anyTargetHasWaitingAnnouncement(targets) {
+    for (let i = 0; i < targets.length; i += 1) {
+      if (matcher.hasWaitingAnnouncement(targets[i].doc, { window: targets[i].win })) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-    const people = matcher.findPeoplePanelButton(document, {
-      window,
-      allowZeroOpacity: isBackgroundContext()
-    });
-    if (!people) return false;
+  function tryOpenPeoplePanel(reason, cooldownMs, targets) {
+    const now = Date.now();
+    if (now - lastPeopleClickAt < PEOPLE_PANEL_MIN_GAP_MS) return false;
+    const reasonLastClick = reason === 'keep_open' ? lastKeepOpenClickAt : lastWaitingPeopleClickAt;
+    if (now - reasonLastClick < cooldownMs) return false;
+
+    const scanTargets = targets || getScanTargets();
+    const allowZeroOpacity = isBackgroundContext();
+    let people = null;
+    let targetCtx = null;
+
+    for (let i = 0; i < scanTargets.length; i += 1) {
+      const ctx = scanTargets[i];
+      const found = matcher.findPeoplePanelButton(ctx.doc, {
+        window: ctx.win,
+        allowZeroOpacity
+      });
+      if (found) {
+        people = found;
+        targetCtx = ctx;
+        break;
+      }
+    }
+
+    if (!people || !targetCtx) return false;
     if (people.isExpanded) {
       keepOpenAttempted = false;
+      ambiguousWaitingAttempted = false;
       return false;
     }
 
-    if (reason === 'keep_open' && people.stateKnown === false && keepOpenAttempted) {
+    if (people.stateKnown === false) {
       // Panel state is ambiguous (no aria-expanded/pressed/controls and no detected drawer);
-      // avoid toggling it closed and open repeatedly.
-      return false;
+      // click at most once to avoid toggling it closed and open repeatedly.
+      if (keepOpenAttempted || (reason === 'waiting' && ambiguousWaitingAttempted)) {
+        return false;
+      }
     }
 
     if (reason === 'waiting' && !people.hasWaitingBadge) {
-      if (!matcher.hasWaitingAnnouncement(document, { window })) {
+      if (!anyTargetHasWaitingAnnouncement(scanTargets)) {
         return false;
       }
     }
 
     lastPeopleClickAt = now;
-    if (reason === 'keep_open' && people.stateKnown === false) {
+    if (reason === 'keep_open') {
+      lastKeepOpenClickAt = now;
+    } else {
+      lastWaitingPeopleClickAt = now;
+    }
+    if (people.stateKnown === false) {
       keepOpenAttempted = true;
+      if (reason === 'waiting') {
+        ambiguousWaitingAttempted = true;
+      }
     }
     try {
-      simulateButtonClick(people.button);
+      simulateButtonClick(people.button, targetCtx.win);
     } catch (err) {
       const friendly = formatFriendlyError(err);
       safeSendMessage(MESSAGE_TYPES.REPORT_ERROR, {
@@ -571,13 +652,15 @@
     }
   }
 
-  function isActionButtonStillActive(btn, labels) {
+  function isActionButtonStillActive(btn, labels, doc, win) {
+    const targetDoc = doc || document;
+    const targetWin = win || window;
     return (
       btn &&
       btn.isConnected !== false &&
-      matcher.isVisibleElement(btn, window, { allowZeroOpacity: isBackgroundContext() }) &&
+      matcher.isVisibleElement(btn, targetWin, { allowZeroOpacity: isBackgroundContext() }) &&
       matcher.classifyButton(btn, labels, {
-        document,
+        document: targetDoc,
         autoOpenViewAll: settings.autoOpenViewAll
       }) !== null
     );
@@ -589,7 +672,12 @@
     const now = Date.now();
 
     for (const [id, entry] of Array.from(confirmingActions.entries())) {
-      const stillActive = isActionButtonStillActive(entry.button, labels);
+      if (entry.win && entry.win !== window && entry.win.closed) {
+        clearTimer(entry.timerId);
+        confirmingActions.delete(id);
+        continue;
+      }
+      const stillActive = isActionButtonStillActive(entry.button, labels, entry.doc, entry.win);
       if (!stillActive) {
         clearTimer(entry.timerId);
         confirmingActions.delete(id);
@@ -608,8 +696,13 @@
     if (!entry || contextInvalidated) return;
     entry.timerId = null;
 
+    if (entry.win && entry.win !== window && entry.win.closed) {
+      confirmingActions.delete(actionId);
+      return;
+    }
+
     const labels = matcher.buildLabelSets(settings.customLabels);
-    const stillActive = isActionButtonStillActive(entry.button, labels);
+    const stillActive = isActionButtonStillActive(entry.button, labels, entry.doc, entry.win);
     confirmingActions.delete(actionId);
 
     if (!stillActive) {
@@ -635,7 +728,9 @@
       return;
     }
 
-    if (!action.button || action.button.isConnected === false) {
+    const targetDoc = action.doc || document;
+    const targetWin = action.win || window;
+    if ((targetWin && targetWin !== window && targetWin.closed) || !action.button || action.button.isConnected === false) {
       scheduleScan();
       return;
     }
@@ -646,12 +741,12 @@
     }
 
     const labels = matcher.buildLabelSets(settings.customLabels);
-    if (!matcher.isVisibleElement(action.button, window, { allowZeroOpacity: isBackgroundContext() })) {
+    if (!matcher.isVisibleElement(action.button, targetWin, { allowZeroOpacity: isBackgroundContext() })) {
       scheduleScan();
       return;
     }
     const recheck = matcher.classifyButton(action.button, labels, {
-      document,
+      document: targetDoc,
       autoOpenViewAll: settings.autoOpenViewAll
     });
     if (!recheck || recheck.kind !== action.kind) {
@@ -662,7 +757,7 @@
     const now = Date.now();
     lastClickedAt.set(action.button, now);
     try {
-      simulateButtonClick(action.button);
+      simulateButtonClick(action.button, targetWin);
     } catch (err) {
       const friendly = formatFriendlyError(err);
       safeSendMessage(MESSAGE_TYPES.REPORT_ERROR, {
@@ -701,6 +796,8 @@
       id: action.id,
       kind: action.kind,
       button: action.button,
+      doc: targetDoc,
+      win: targetWin,
       clickedAt: now,
       timerId
     });
@@ -737,13 +834,21 @@
       if (queuedAction) return;
 
       const inBackground = isBackgroundContext();
-      const actions = matcher.findAdmitActions(document, {
-        window,
-        customLabels: settings.customLabels,
-        autoOpenViewAll: settings.autoOpenViewAll,
-        allowZeroOpacity: inBackground,
-        includeFallback: true
-      });
+      const targets = getScanTargets();
+      const actions = [];
+      for (let i = 0; i < targets.length; i += 1) {
+        const ctx = targets[i];
+        const found = matcher.findAdmitActions(ctx.doc, {
+          window: ctx.win,
+          customLabels: settings.customLabels,
+          autoOpenViewAll: settings.autoOpenViewAll,
+          allowZeroOpacity: inBackground,
+          includeFallback: true
+        });
+        for (let j = 0; j < found.length; j += 1) {
+          actions.push({ ...found[j], doc: ctx.doc, win: ctx.win });
+        }
+      }
 
       const next = pickNextAction(actions);
       if (next) {
@@ -762,6 +867,8 @@
           button: next.button,
           count: next.count,
           container: next.container,
+          doc: next.doc,
+          win: next.win,
           queuedAt: Date.now(),
           targetDelayMs: delay
         };
@@ -781,11 +888,11 @@
       }
 
       // Auto-open the People panel if someone is waiting or Keep People panel open is enabled.
-      if (settings.autoOpenViewAll && tryOpenPeoplePanel('waiting', PEOPLE_PANEL_COOLDOWN_MS)) {
+      if (settings.autoOpenViewAll && tryOpenPeoplePanel('waiting', PEOPLE_PANEL_COOLDOWN_MS, targets)) {
         return;
       }
 
-      if (settings.keepPeoplePanelOpen && tryOpenPeoplePanel('keep_open', KEEP_OPEN_COOLDOWN_MS)) {
+      if (settings.keepPeoplePanelOpen && tryOpenPeoplePanel('keep_open', KEEP_OPEN_COOLDOWN_MS, targets)) {
         return;
       }
 
@@ -794,19 +901,28 @@
         return;
       }
 
-      if (matcher.hasWaitingAnnouncement(document, { window })) {
+      if (anyTargetHasWaitingAnnouncement(targets)) {
         reportDiag(DIAG_EVENTS.WAITING_DETECTED, 'Waiting participant detected');
         if (uiWarningTimer === null && lastReportedState !== TAB_STATES.UI_WARNING) {
           uiWarningTimer = setTimeout(() => {
             uiWarningTimer = null;
             if (!stateReady || !tabEnabled || !isMeetingPath(location.pathname) || queuedAction) return;
-            const retry = matcher.findAdmitActions(document, {
-              window,
-              customLabels: settings.customLabels,
-              autoOpenViewAll: settings.autoOpenViewAll,
-              allowZeroOpacity: isBackgroundContext()
-            });
-            if (retry.length === 0 && matcher.hasWaitingAnnouncement(document, { window })) {
+            const retryTargets = getScanTargets();
+            let hasRetry = false;
+            for (let i = 0; i < retryTargets.length; i += 1) {
+              const ctx = retryTargets[i];
+              const retry = matcher.findAdmitActions(ctx.doc, {
+                window: ctx.win,
+                customLabels: settings.customLabels,
+                autoOpenViewAll: settings.autoOpenViewAll,
+                allowZeroOpacity: isBackgroundContext()
+              });
+              if (retry.length > 0) {
+                hasRetry = true;
+                break;
+              }
+            }
+            if (!hasRetry && anyTargetHasWaitingAnnouncement(retryTargets)) {
               reportTabStatus(
                 TAB_STATES.UI_WARNING,
                 'Join prompt detected, but the admission button could not be identified.',
@@ -864,19 +980,27 @@
     }, SCAN_THROTTLE_MS);
   }
 
-  function checkRouteChange() {
-    if (typeof location === 'undefined') return;
+  function checkRouteChange(options) {
+    const skipSync = Boolean(options && options.skipSync === true);
+    if (typeof location === 'undefined') return false;
     if (location.pathname !== lastPath) {
       lastPath = location.pathname;
       lastReportedState = null;
       lastReportedNote = '';
       lastPeopleClickAt = 0;
+      lastWaitingPeopleClickAt = 0;
+      lastKeepOpenClickAt = 0;
       keepOpenAttempted = false;
+      ambiguousWaitingAttempted = false;
       lastSyncSeq = 0;
       ensureObserverHealthy('route_change');
       registerWithBackground('route_change');
-      syncAutomationState();
+      if (!skipSync) {
+        syncAutomationState();
+      }
+      return true;
     }
+    return false;
   }
 
   function isOwnUiMutation(mutation) {
@@ -980,8 +1104,97 @@
     return true;
   }
 
+  function detachPipObserver() {
+    if (pipObserver) {
+      try {
+        pipObserver.disconnect();
+      } catch {
+        // Ignore disconnect errors during PiP teardown.
+      }
+      pipObserver = null;
+      pipObservedRoot = null;
+    }
+    if (pipWindow && pipPageHideListener && typeof pipWindow.removeEventListener === 'function') {
+      try {
+        pipWindow.removeEventListener('pagehide', pipPageHideListener);
+      } catch {
+        // Ignore closed-window listener cleanup errors.
+      }
+    }
+    pipPageHideListener = null;
+    pipWindow = null;
+  }
+
+  function attachPipObserver(targetWin) {
+    if (contextInvalidated) return false;
+    let body = null;
+    try {
+      if (!targetWin || targetWin.closed || !targetWin.document) return false;
+      body = targetWin.document.body;
+    } catch {
+      return false;
+    }
+    if (!body) return false;
+    if (
+      pipObserver &&
+      pipWindow === targetWin &&
+      pipObservedRoot === body &&
+      pipObservedRoot.isConnected !== false
+    ) {
+      return true;
+    }
+    detachPipObserver();
+
+    pipWindow = targetWin;
+    pipObservedRoot = body;
+    pipObserver = new MutationObserver(onMutations);
+    pipObserver.observe(body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      characterData: true,
+      attributeFilter: OBSERVED_ATTRIBUTES
+    });
+    if (typeof targetWin.addEventListener === 'function') {
+      pipPageHideListener = () => {
+        detachPipObserver();
+      };
+      targetWin.addEventListener('pagehide', pipPageHideListener, { once: true });
+    }
+    return true;
+  }
+
+  function ensurePipObserverHealthy() {
+    if (contextInvalidated) return;
+    try {
+      const pipApi =
+        typeof window !== 'undefined' && window.documentPictureInPicture
+          ? window.documentPictureInPicture
+          : null;
+      const liveWin = pipApi && pipApi.window && !pipApi.window.closed ? pipApi.window : null;
+      if (liveWin) {
+        attachPipObserver(liveWin);
+      } else if (pipWindow && pipWindow.closed) {
+        detachPipObserver();
+      }
+    } catch {
+      detachPipObserver();
+    }
+  }
+
+  function onPipEnter(event) {
+    if (contextInvalidated) return;
+    const targetWin = event && event.window ? event.window : null;
+    if (!targetWin) return;
+    attachPipObserver(targetWin);
+    if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
+      scheduleScanImmediate();
+    }
+  }
+
   function ensureObserverHealthy(reason) {
     if (contextInvalidated) return false;
+    ensurePipObserverHealthy();
     if (!document.body) {
       if (!domReadyListener && typeof document.addEventListener === 'function') {
         domReadyListener = () => {
@@ -1092,7 +1305,7 @@
 
     if (message.type === MESSAGE_TYPES.SYNC_TAB_STATE) {
       const p = message.payload && typeof message.payload === 'object' ? message.payload : {};
-      checkRouteChange();
+      const routeChanged = checkRouteChange({ skipSync: true });
 
       const incomingSeq = Number.isInteger(p.syncSeq) && p.syncSeq >= 0 ? p.syncSeq : null;
       if (incomingSeq !== null && incomingSeq < lastSyncSeq) {
@@ -1116,8 +1329,12 @@
       stateReady = true;
       if (!tabEnabled) {
         cancelPendingWork();
-        reportTabStatus(TAB_STATES.PAUSED, 'Automation is paused', false);
-      } else if (!wasEnabled && tabEnabled) {
+        reportTabStatus(
+          isMeetingPath(location.pathname) ? TAB_STATES.PAUSED : TAB_STATES.NOT_MEET,
+          isMeetingPath(location.pathname) ? 'Automation is paused' : 'Not in an active meeting room',
+          false
+        );
+      } else if (routeChanged || (!wasEnabled && tabEnabled)) {
         syncAutomationState();
       } else {
         ensureObserverHealthy('sync');
@@ -1128,6 +1345,7 @@
     }
 
     if (message.type === MESSAGE_TYPES.SCAN_NOW) {
+      checkRouteChange();
       ensureObserverHealthy('scan_now');
       if (stateReady && tabEnabled && isMeetingPath(location.pathname)) {
         flushQueuedActionIfDue(false);
@@ -1177,6 +1395,9 @@
       window.addEventListener('pageshow', onPageShow);
       window.addEventListener('focus', onWindowFocus);
       window.addEventListener('blur', onWindowBlur);
+      if (window.documentPictureInPicture && typeof window.documentPictureInPicture.addEventListener === 'function') {
+        window.documentPictureInPicture.addEventListener('enter', onPipEnter);
+      }
     }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1201,6 +1422,9 @@
       window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('blur', onWindowBlur);
+      if (window.documentPictureInPicture && typeof window.documentPictureInPicture.removeEventListener === 'function') {
+        window.documentPictureInPicture.removeEventListener('enter', onPipEnter);
+      }
     }
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -1226,6 +1450,7 @@
   function shutdown() {
     alive = false;
     cancelPendingWork();
+    detachPipObserver();
     if (observer) {
       try {
         observer.disconnect();

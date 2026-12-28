@@ -657,3 +657,35 @@ test('matches count-suffixed Admit and Admit all variants conservatively while k
   assert.equal(esRes[0].kind, 'admitAll');
   assert.equal(esRes[0].count, 2);
 });
+
+test('rejects inert buttons/ancestors and foreground opacity:0 ancestors while allowing background fade-ins', () => {
+  const inertBtn = makeElement({ tag: 'BUTTON', text: 'Admit', attrs: { inert: '' } });
+  const inertDialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), inertBtn]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([inertDialog]), { allowZeroOpacity: true }).length, 0);
+
+  const insideInertAncestor = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog', inert: '' },
+    children: [
+      makeElement({ tag: 'SPAN', text: 'Someone wants to join' }),
+      makeElement({ tag: 'BUTTON', text: 'Admit' })
+    ]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([insideInertAncestor]), { allowZeroOpacity: true }).length, 0);
+
+  const opacityAncestor = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    style: { opacity: '0' },
+    children: [
+      makeElement({ tag: 'SPAN', text: 'Someone wants to join' }),
+      makeElement({ tag: 'BUTTON', text: 'Admit' })
+    ]
+  });
+  assert.equal(matcher.findAdmitActions(makeDocument([opacityAncestor]), { allowZeroOpacity: false }).length, 0);
+  assert.equal(matcher.findAdmitActions(makeDocument([opacityAncestor]), { allowZeroOpacity: true }).length, 1);
+});

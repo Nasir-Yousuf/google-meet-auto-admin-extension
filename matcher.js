@@ -56,9 +56,17 @@
     return Number.isFinite(parsed) && parsed === 0;
   }
 
+  function isInertElement(el) {
+    if (!el) return false;
+    if (el.inert === true) return true;
+    if (typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) return true;
+    return false;
+  }
+
   function isDisabledButton(el) {
     if (!el) return true;
     if (el.disabled === true) return true;
+    if (isInertElement(el)) return true;
     if (typeof el.hasAttribute === 'function') {
       if (el.hasAttribute('disabled') || el.hasAttribute('hidden')) return true;
     }
@@ -73,6 +81,7 @@
 
   function isHiddenByStyleOrAttr(el, view, allowZeroOpacity, isAncestor) {
     if (!el) return true;
+    if (isInertElement(el)) return true;
     if (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) return true;
     if (typeof el.getAttribute === 'function') {
       const ariaHidden = el.getAttribute('aria-hidden');
@@ -82,10 +91,10 @@
       const style = view.getComputedStyle(el);
       if (style) {
         if (style.display === 'none') return true;
+        if (!allowZeroOpacity && isZeroOpacity(style.opacity)) return true;
         if (!isAncestor) {
           if (
             style.visibility === 'hidden' ||
-            (!allowZeroOpacity && isZeroOpacity(style.opacity)) ||
             style.pointerEvents === 'none'
           ) {
             return true;
@@ -111,15 +120,14 @@
       return false;
     }
 
-    // Always reject buttons inside hidden, aria-hidden, or display:none ancestors
-    // (even when getClientRects() is non-empty, as with aria-hidden="true", or empty
-    // in minimized windows). Ancestor pointer-events:none is allowed because overlays
-    // often set pointer-events:auto on the inner dialog/button.
+    // Always reject buttons inside inert, hidden, aria-hidden, or display:none ancestors
+    // (and opacity:0 ancestors in foreground mode). Ancestor pointer-events:none is allowed
+    // because overlays often set pointer-events:auto on the inner dialog/button.
     let cur = el.parentElement;
     let depth = 0;
     while (cur && depth < MAX_ANCESTOR_VISIBILITY_DEPTH) {
       const tag = (cur.tagName || '').toUpperCase();
-      if (isHiddenByStyleOrAttr(cur, view, true, true)) return false;
+      if (isHiddenByStyleOrAttr(cur, view, allowZeroOpacity, true)) return false;
       if (tag === 'BODY' || tag === 'HTML') break;
       cur = cur.parentElement;
       depth += 1;

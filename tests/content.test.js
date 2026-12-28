@@ -826,3 +826,173 @@ test('content script rejects stale out-of-order SYNC_TAB_STATE and honors rapid 
   await flushMicrotasks();
   assert.equal(admit.clickCount, 1);
 });
+
+test('observes inert attribute and clicks only after inert is removed', async () => {
+  const doc = makeDocument();
+  const admit = makeElement({ tag: 'BUTTON', text: 'Admit' });
+  const dialog = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog', inert: '' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), admit]
+  });
+  doc.body.appendChild(dialog);
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  assert.ok(env.observers[0].observeOptions.attributeFilter.includes('inert'));
+  assert.equal(admit.clickCount, 0);
+
+  dialog.removeAttribute('inert');
+  env.observers[0].trigger([], { type: 'attributes', target: dialog, attributeName: 'inert' });
+  await flushMicrotasks();
+  assert.equal(admit.clickCount, 1);
+});
+
+test('ambiguous People panel with waiting announcement does not toggle-loop', async () => {
+  const doc = makeDocument();
+  const peopleBtn = makeElement({ tag: 'BUTTON', attrs: { 'aria-label': 'People' } });
+  const customDrawer = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'region' },
+    children: [
+      makeElement({ tag: 'H2', text: 'Attendees' }),
+      makeElement({ tag: 'DIV', attrs: { 'aria-live': 'polite' }, text: 'Someone wants to join this call' })
+    ]
+  });
+  doc.body.appendChild(peopleBtn);
+  doc.body.appendChild(customDrawer);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false, autoOpenViewAll: true, keepPeoplePanelOpen: true },
+    doc
+  });
+  await flushMicrotasks();
+  env.advanceTimers(35000);
+  assert.equal(peopleBtn.clickCount, 1);
+});
+
+test('separate keep_open and waiting cooldowns allow prompt opening after min gap', async () => {
+  const doc = makeDocument();
+  const peopleBtn = makeElement({
+    tag: 'BUTTON',
+    attrs: { 'aria-label': 'People', 'aria-expanded': 'false' },
+    onClick: () => peopleBtn.setAttribute('aria-expanded', 'true')
+  });
+  doc.body.appendChild(peopleBtn);
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false, autoOpenViewAll: true, keepPeoplePanelOpen: true },
+    doc
+  });
+  await flushMicrotasks();
+  env.advanceTimers(200);
+  assert.equal(peopleBtn.clickCount, 1);
+
+  // User closes panel right after boot, then a participant knocks 2s later (well under old 8s shared cooldown)
+  peopleBtn.setAttribute('aria-expanded', 'false');
+  peopleBtn.setAttribute('aria-label', 'People (1 waiting)');
+  env.advanceTimers(2000);
+  env.observers[0].trigger([peopleBtn]);
+  await flushMicrotasks();
+  env.advanceTimers(200);
+  assert.equal(peopleBtn.clickCount, 2);
+});
+
+test('SYNC_TAB_STATE route change with enabled=false emits paused without transient waiting', async () => {
+  const doc = makeDocument();
+  const env = createContentEnv({
+    pathname: '/room-a',
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  await flushMicrotasks();
+
+  env.messages.length = 0;
+  env.location.pathname = '/room-b';
+  await env.mock._send({
+    type: shared.MESSAGE_TYPES.SYNC_TAB_STATE,
+    payload: { tabId: 101, enabled: false, syncSeq: 2 }
+  });
+  await flushMicrotasks();
+
+  const statuses = env.messages
+    .filter((m) => m.type === shared.MESSAGE_TYPES.REPORT_TAB_STATUS)
+    .map((m) => m.payload.state);
+  assert.deepEqual(statuses, [shared.TAB_STATES.PAUSED]);
+});
+
+test('observes Document Picture-in-Picture window, admits inside PiP, and detaches on pagehide', async () => {
+  const doc = makeDocument();
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+
+  const pipListeners = new Map();
+  const pipApiListeners = new Map();
+  const pipDoc = makeDocument();
+  const pipWin = {
+    closed: false,
+    document: pipDoc,
+    getComputedStyle: (el) => pipDoc.defaultView.getComputedStyle(el),
+    addEventListener(type, fn) {
+      if (!pipListeners.has(type)) pipListeners.set(type, new Set());
+      pipListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (pipListeners.has(type)) pipListeners.get(type).delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of [...(pipListeners.get(type) || [])]) fn({});
+    }
+  };
+  pipDoc.defaultView.PointerEvent = class { constructor(type, opts) { this.type = type; this.opts = opts; } };
+  pipDoc.defaultView.MouseEvent = class { constructor(type, opts) { this.type = type; this.opts = opts; } };
+
+  const env = createContentEnv({
+    initialLocal: { enabled: true, delayMs: 0, showToast: false },
+    doc
+  });
+  env.fakeWindow.documentPictureInPicture = {
+    window: null,
+    addEventListener(type, fn) {
+      if (!pipApiListeners.has(type)) pipApiListeners.set(type, new Set());
+      pipApiListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (pipApiListeners.has(type)) pipApiListeners.get(type).delete(fn);
+    }
+  };
+  await flushMicrotasks();
+
+  // Re-check healthy observer with PiP already open
+  env.fakeWindow.documentPictureInPicture.window = pipWin;
+  await env.mock._send({ type: shared.MESSAGE_TYPES.PING_CONTENT, payload: {} });
+  assert.equal(env.observers.length, 2);
+  assert.equal(env.observers[1].observeTarget, pipDoc.body);
+
+  const pipAdmit = makeElement({ tag: 'BUTTON', text: 'Admit', onClick: () => pipAdmit.remove() });
+  const pipDlg = makeElement({
+    tag: 'DIV',
+    attrs: { role: 'dialog' },
+    children: [makeElement({ tag: 'SPAN', text: 'Someone wants to join' }), pipAdmit]
+  });
+  pipDoc.body.appendChild(pipDlg);
+  env.observers[1].trigger([pipDlg]);
+  await flushMicrotasks();
+
+  assert.equal(pipAdmit.clickCount, 1);
+  assert.equal(env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.REPORT_ACTION).length, 1);
+
+  env.observers[1].trigger([], { type: 'childList', removedNodes: [pipAdmit] });
+  await flushMicrotasks();
+  assert.equal(env.messages.filter((m) => m.type === shared.MESSAGE_TYPES.CONFIRM_ACTION).length, 1);
+
+  pipWin.closed = true;
+  pipWin.dispatch('pagehide');
+  assert.equal(env.observers[1].disconnected, true);
+});
